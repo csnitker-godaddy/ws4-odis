@@ -92,17 +92,24 @@ the same process with an in-memory replay cache.
 
 ### How the presenter verifies partners
 
-[ans-partners.json](ans-partners.json) holds the shared list of trusted logs and
-the expected HTTPS URL, ANS name, registration UUID and log for each partner.
-Several destinations can use the same log. The grant must authorize the exact
-URL. Changing the destination leaves the caller's ANS binding alone.
+The grant authorizes an exact HTTPS URL. [ans-trust.json](ans-trust.json)
+lists the transparency logs the organization trusts for remote agents. The
+Bridge can verify a new partner on any of those logs without a directory of
+partner names, registration IDs or log assignments.
 
 The [presenter](../../src/odis_harness/bridge/ans_peer.py) sends a bodyless
-`HEAD` to that URL. It checks the partner's receipt and ACTIVE status against
-the configured log, matches the registered host to the URL and checks the
-actual TLS leaf against `validServerCerts`. Normal TLS chain and hostname
-checks also apply. Only then does it sign and send the update on the same
-connection. It checks the response evidence before returning the result.
+`HEAD` to the approved URL. The receipt's issuer selects a trusted log.
+If the receipt omits the issuer, its key ID must match exactly one cached log.
+The Bridge verifies the receipt and ACTIVE status under that same log,
+matches the registered host to the URL and checks the live TLS certificate
+against `validServerCerts`. Normal TLS chain and hostname checks also apply.
+The presenter signs and sends the update on that connection. The response
+must verify under the same log and registration as the initial check.
+
+If a policy requires a particular registration, add an optional `pins` map
+to [ans-trust.json](ans-trust.json). Each key is an exact canonical HTTPS URL.
+Its value specifies `registry`, `ans_name` and `registration_id`. A pin can
+restrict an authorized destination. It cannot add a trusted log or authorize a URL.
 
 This example requires the partner to support that `HEAD` exchange and return
 both SCITT headers on both responses. It rejects missing or invalid evidence,
@@ -154,20 +161,23 @@ The generated example uses revision 2.
 
 ### Use existing partner registrations
 
-`--local-tl` controls the caller. To use real partner logs too, pass
-`--partner-tl DIR`. Copy [ans-partners.json](ans-partners.json) into that
-directory. For each log set `url` and the signed-note `origin`. For each
-partner set the binding to its existing registration and the URL to
-`https://<registered-host>:8099/update_issue`.
+`--local-tl` controls the caller. To host local test services with existing
+registrations, pass `--partner-tl DIR`. Copy two files into that directory.
+
+- In [ans-trust.json](ans-trust.json), set each trusted log's `url` and
+  signed-note `origin` for the Bridge.
+- In [partner-fixtures.json](partner-fixtures.json), give each test server
+  its own binding and `https://<registered-host>:8099/update_issue` URL.
+  The server uses that binding to fetch its receipt and status token.
 
 The [loopback fixture](ans_fixture.py) hosts each partner in turn. It needs
 `DIR/<partner>/server.pem` containing that partner's server certificate and
 matching private key, plus `DIR/<partner>/server-root.crt` for the test CA.
 Keep these under the ignored `build/` directory. Only the fixture needs server
-key material. The Bridge loads public trust data through
-[`PartnerConfig.peers`](ans_config.py) and reads partner evidence from HTTPS
-responses. The fixture routes the configured DNS names to loopback while
-retaining the original TLS server name, HTTP host and signed URL.
+key material. It routes the DNS names to loopback while retaining the original
+TLS server name, HTTP host and signed URL. For an independently hosted service,
+[`TrustConfig.peer`](ans_config.py) takes only the destination URL and the
+logs opened by `TrustConfig.open_logs`.
 
 With the reference RA, use the first `certificatePEM` from
 `GET /v2/ans/agents/{agentId}/certificates/server` and append
@@ -187,10 +197,11 @@ addresses. An unknown key ID triggers one refresh, limited to once every five
 minutes per log. Keys stay scoped to that log. Refreshes retain earlier keys,
 including on failure. Set `root_keys` to a verifier file for static pins instead.
 
-The Bridge prepares the signed checkpoint for each configured registration's
-receipt tree size. That checkpoint can predate the latest entry. For HTTP 503,
-wait for the next checkpoint and rerun. Restart the example after a change to
-the registration, receipt tree size or static pins.
+The Bridge caches the ten most recent signed checkpoints per partner log at
+startup. If a verified receipt refers to an uncached tree size, the Bridge
+fetches that signed checkpoint from the trusted log and caches it. The request
+stops if the Bridge cannot verify inclusion. This lookup uses the tree size
+only. The caller's own receipt and checkpoint load separately at startup.
 
 The [caller](../../src/odis_harness/bridge/ans_status.py) refreshes its status
 token halfway through the signed lifetime. A reused token or transient error
@@ -295,7 +306,8 @@ docker compose -f examples/openshell-gated-agent/gateway/docker-compose.yml down
 | `ans_demo.py` | ODIS presenter, policy trace and end-to-end checks. |
 | `agent-registration.json` | Sample ODIS registration with an optional ANS binding. |
 | `ans-presenter.json` and `ans_config.py` | Host settings and local registration loading. |
-| `ans-partners.json` | Shared trusted logs and expected partner registrations. |
+| `ans-trust.json` | Shared trusted logs and optional registration pins. |
+| `partner-fixtures.json` | Registrations used to host the local HTTPS test services. |
 | `ans_fixture.py` | Generated ANS evidence and the local partner TLS certificate. |
 | [Bridge ANS modules](../../src/odis_harness/bridge/) | Registration binding, TL trust, partner authentication, status refresh and Method B signing. |
 | `ans_partner.py` | Local HTTPS partner, ANS verification and ticket policy. |

@@ -1,0 +1,18 @@
+{
+  "east": {
+    "url": "https://jira.east.example.test:8099/update_issue",
+    "binding": {
+      "registry": "east-log",
+      "ans_name": "ans://v1.0.0.jira.east.example.test",
+      "registration_id": "7adcfb97-e1a3-4032-bb55-c61d8e5c56df"
+    }
+  },
+  "west": {
+    "url": "https://jira.west.example.test:8099/update_issue",
+    "binding": {
+      "registry": "west-log",
+      "ans_name": "ans://v1.0.0.jira.west.example.test",
+      "registration_id": "de95afea-b4e3-4d4e-99cd-8e57e5623841"
+    }
+  }
+}

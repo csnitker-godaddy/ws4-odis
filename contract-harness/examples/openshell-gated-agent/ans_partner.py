@@ -24,7 +24,7 @@ from odis_harness.bridge.ans_log import EVIDENCE_ERRORS
 if TYPE_CHECKING:
     from starlette.requests import Request
 
-    from odis_harness.bridge.ans_log import Checkpoint
+    from odis_harness.bridge.ans_log import TrustedLog
     from odis_harness.bridge.ans_registration import AnsBinding
 
 PATH = "/update_issue"
@@ -76,7 +76,7 @@ class Partner:
     def __init__(
         self,
         binding: AnsBinding,
-        checkpoint: Checkpoint,
+        log: TrustedLog,
         *,
         url: str,
         headers: dict[str, str],
@@ -85,7 +85,7 @@ class Partner:
         self.url = url
         self.headers = headers
         self.binding = binding
-        self.checkpoint = checkpoint
+        self.log = log
         self.profile = profile
         self.seen: set[str] = set()
         self.accepted: dict[str, str] = {}
@@ -105,7 +105,7 @@ class Partner:
         body = await request.body()
         try:
             jti, ans_name = await self._verify(request, body)
-        except (*EVIDENCE_ERRORS, jwt.PyJWTError):
+        except (*EVIDENCE_ERRORS, httpx.HTTPError, jwt.PyJWTError):
             print("[partner] Rejected the ANS proof or evidence")
             return PlainTextResponse("Invalid ANS proof", status_code=401)
         print(f"[partner] Verified SCITT receipt, ACTIVE status and certificate for {ans_name}")
@@ -148,7 +148,7 @@ class Partner:
         if type(profile) is not int or profile != self.profile:
             message = "Unexpected ANS Method B revision"
             raise ValueError(message)
-        evidence = await self.checkpoint.verify_snapshot(
+        evidence = await self.log.verify_snapshot(
             binding=self.binding,
             profile=self.profile,
             receipt=receipt,

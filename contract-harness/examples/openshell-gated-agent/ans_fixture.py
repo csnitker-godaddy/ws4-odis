@@ -16,7 +16,7 @@ import cbor2
 import httpcore
 import httpx
 import jwt
-from ans_config import PartnerConfig
+from ans_config import TrustConfig
 from ans_partner import PATH
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
@@ -29,24 +29,24 @@ from cryptography.hazmat.primitives.serialization import (
 )
 from jwt.utils import der_to_raw_signature
 from openshell_demo import VENDOR_PORT
+from pydantic import BaseModel, TypeAdapter
 
 from odis_harness.bridge.ans import AnsSigner, evidence_headers
 from odis_harness.bridge.ans_log import (
     COSE_SIGN1,
     ES256,
     STATUS_TYPE,
-    Checkpoint,
     TrustedLog,
     inclusion_root,
     key_id,
 )
+from odis_harness.bridge.ans_registration import AnsBinding  # noqa: TC001 - Pydantic field
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
     from contextlib import AsyncExitStack
 
     from odis_harness.bridge.ans_peer import AnsPeer
-    from odis_harness.bridge.ans_registration import AnsBinding
 
 _LOG = "tl.example.test"
 _RA = "ra.example.test"
@@ -218,6 +218,7 @@ def generate(binding: AnsBinding, origin: str = _LOG) -> Fixture:
             }
         ],
     }
+    history = _json({"checkpoints": [checkpoint]})
     path = f"/v1/agents/{binding.registration_id}"
     return Fixture(
         key,
@@ -226,16 +227,15 @@ def generate(binding: AnsBinding, origin: str = _LOG) -> Fixture:
         server,
         {
             "/root-keys": keys.encode("ascii"),
-            "/v1/log/checkpoint/history?fromSize=1&toSize=1&limit=1": _json(
-                {"checkpoints": [checkpoint]}
-            ),
+            "/v1/log/checkpoint/history?order=DESC&limit=10": history,
+            "/v1/log/checkpoint/history?fromSize=1&toSize=1&limit=1": history,
             f"{path}/receipt": receipt,
             f"{path}/status-token": _sign1(log, cbor2.dumps(status), {3: STATUS_TYPE}),
         },
     )
 
 
-async def issue_identity(binding: AnsBinding) -> tuple[AnsSigner, Checkpoint]:
+async def issue_identity(binding: AnsBinding) -> tuple[AnsSigner, TrustedLog]:
     fixture = generate(binding)
     async with httpx.AsyncClient(
         base_url=f"https://{_LOG}", transport=fixture.transport()
@@ -244,14 +244,26 @@ async def issue_identity(binding: AnsBinding) -> tuple[AnsSigner, Checkpoint]:
         await log.bootstrap(fixture.responses["/root-keys"].decode("ascii"))
         path = f"/v1/agents/{binding.registration_id}"
         receipt = await log.get(f"{path}/receipt")
-        checkpoint = await log.checkpoint(receipt)
-        evidence = await checkpoint.verify_snapshot(
+        evidence = await log.verify_snapshot(
             binding=binding,
             certificate=fixture.certificate,
             receipt=receipt,
             token=await log.get(f"{path}/status-token"),
         )
-        return AnsSigner(key=fixture.key, evidence=evidence), checkpoint
+        return AnsSigner(key=fixture.key, evidence=evidence), log
+
+
+class PartnerFixture(BaseModel, extra="forbid"):
+    """The local HTTPS service needs its own registration to serve evidence."""
+
+    url: str
+    binding: AnsBinding
+
+
+def partner_fixtures(directory: Path = Path(__file__).parent) -> dict[str, PartnerFixture]:
+    return TypeAdapter(dict[str, PartnerFixture]).validate_json(
+        (directory / "partner-fixtures.json").read_bytes()
+    )
 
 
 @dataclass(frozen=True)
@@ -265,34 +277,42 @@ async def partner_sites(
     stack: AsyncExitStack, directory: Path | None, names: list[str] | None
 ) -> list[PartnerSite]:
     """Host local HTTPS partners with generated or pre-enrolled server certificates."""
-    config = PartnerConfig.load(directory) if directory else PartnerConfig.load()
-    selected = names or [next(iter(config.partners))]
+    base = directory or Path(__file__).parent
+    config = TrustConfig.load(base)
+    partners = partner_fixtures(base)
+    selected = names or list(partners)[:1]
+    if not selected or not set(selected) <= partners.keys():
+        message = f"Choose a demo partner from {list(partners)}"
+        raise ValueError(message)
     fixtures = {}
     transports = None
     if directory is None:
         print("[ANS fixture] Generated partner registrations and independent TLs")
-        for destination in config.partners.values():
+        for destination in partners.values():
             alias = destination.binding.registry
             fixtures[alias] = generate(destination.binding, config.registries[alias].origin)
         transports = {alias: fixture.transport() for alias, fixture in fixtures.items()}
-    base = directory or Path(stack.enter_context(tempfile.TemporaryDirectory()))
-    peers = await config.peers(stack, base, selected, transports=transports)
+    logs = await config.open_logs(stack, base, transports=transports)
+    pem_dir = directory or Path(stack.enter_context(tempfile.TemporaryDirectory()))
     sites = []
-    for name, peer in peers.items():
-        url = httpx.URL(peer.url)
+    for name in selected:
+        destination = partners[name]
+        binding = destination.binding
+        url = httpx.URL(destination.url)
         if url.port != VENDOR_PORT or url.path != PATH:
             message = f"Expected the demo partner on :{VENDOR_PORT}{PATH}"
             raise ValueError(message)
         if directory is None:
-            pem = base / f"{name}.pem"
-            tls = fixtures[peer.binding.registry].partner_tls(pem)
+            pem = pem_dir / f"{name}.pem"
+            tls = fixtures[binding.registry].partner_tls(pem)
         else:
             pem = base / name / "server.pem"
             tls = ssl.create_default_context(cafile=str(base / name / "server-root.crt"))
-        log = peer.checkpoint.log
-        path = f"/v1/agents/{peer.binding.registration_id}"
+        log = logs[binding.registry]
+        path = f"/v1/agents/{binding.registration_id}"
         headers = evidence_headers(
             await log.get(f"{path}/receipt"), await log.get(f"{path}/status-token")
         )
+        peer = config.peer(destination.url, logs)
         sites.append(PartnerSite(replace(peer, tls=tls, network=Loopback()), headers, pem))
     return sites

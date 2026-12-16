@@ -4,18 +4,27 @@ import asyncio
 import base64
 import time
 from contextlib import AsyncExitStack
+from dataclasses import replace
 from types import SimpleNamespace
+from uuid import uuid4
 
 import cbor2
 import httpx
 import pytest
-from ans_config import PartnerConfig, Registry
-from ans_fixture import _sign1, generate
+from ans_config import Registry, TrustConfig
+from ans_fixture import Loopback, _sign1, generate, partner_fixtures
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from starlette.applications import Starlette
+from starlette.responses import Response
+from starlette.routing import Route
 
 from odis_harness.bridge import ans_log
-from odis_harness.bridge.ans_log import STATUS_TYPE, key_id
+from odis_harness.bridge.ans import evidence_headers
+from odis_harness.bridge.ans_log import STATUS_TYPE, TrustedLog, key_id
+from odis_harness.bridge.ans_registration import AnsBinding
+from odis_harness.mcp_forwarder.transports import free_loopback_port, serving_http
 
 pytestmark = pytest.mark.enable_socket  # asyncio uses a local socket pair.
 _TL = "tl.example.test"
@@ -117,18 +126,13 @@ async def test_static_pins_never_accept_network_additions(tmp_path):
             await log.key(key_id(_key()))
 
 
-async def test_partner_trust_is_shared_per_log_and_requires_only_public_material(tmp_path):
-    config = PartnerConfig.load()
-    destination = config.partners["east"]
-    config.partners["other_endpoint"] = destination.model_copy(
-        update={"url": "https://jira.east.example.test/other"}
-    )
-    fixtures = {
-        dest.binding.registry: generate(
-            dest.binding, config.registries[dest.binding.registry].origin
-        )
-        for dest in (destination, config.partners["west"])
-    }
+@pytest.mark.parametrize("issuer", ["east-log", "west-log"])
+async def test_partner_trust_needs_no_partner_directory_or_registration_lookups(tmp_path, issuer):
+    config = TrustConfig.load()
+    assert not config.pins
+    host = "quotes.example.test"
+    binding = AnsBinding(registry=issuer, ans_name=f"ans://v1.0.0.{host}", registration_id=uuid4())
+    fixtures = {name: generate(binding, log.origin) for name, log in config.registries.items()}
     requests = []
 
     def transport(fixture):
@@ -140,22 +144,93 @@ async def test_partner_trust_is_shared_per_log_and_requires_only_public_material
 
     transports = {name: transport(fix) for name, fix in fixtures.items()}
     async with AsyncExitStack() as stack:
-        peers = await config.peers(stack, tmp_path, list(config.partners), transports=transports)
-        log = peers["east"].checkpoint.log
-        assert log is peers["other_endpoint"].checkpoint.log
-        assert log is not peers["west"].checkpoint.log
-        assert [url for url in requests if url.endswith("/root-keys")] == [
+        logs = await config.open_logs(stack, tmp_path, transports=transports)
+        port = free_loopback_port()
+        url = f"https://{host}:{port}/quote"
+        peer = config.peer(url, logs)
+        assert peer.expected is None
+        assert peer.logs is config.peer(url + "/other", logs).logs
+        assert requests == [
             "https://tl.east.example.test/root-keys",
+            "https://tl.east.example.test/v1/log/checkpoint/history?order=DESC&limit=10",
             "https://tl.west.example.test/root-keys",
+            "https://tl.west.example.test/v1/log/checkpoint/history?order=DESC&limit=10",
         ]
-        assert all("status-token" not in url for url in requests)
         assert not list(tmp_path.iterdir())
+        requests.clear()
+        fixture = fixtures[issuer]
+        path = f"/v1/agents/{binding.registration_id}"
+        headers = evidence_headers(
+            fixture.responses[f"{path}/receipt"], fixture.responses[f"{path}/status-token"]
+        )
+        for instance in fixtures.values():
+            instance.responses.clear()
+
+        async def serve_partner(request):
+            assert request.method == "HEAD"
+            return Response(headers=headers)
+
+        pem = tmp_path / "server.pem"
+        app = Starlette(routes=[Route("/quote", serve_partner, methods=["HEAD"])])
+        peer = replace(peer, tls=fixture.partner_tls(pem), network=Loopback())
+        async with (
+            serving_http(app, port=port, ssl_certfile=str(pem)),
+            peer.connect() as (identity, _),
+        ):
+            assert identity == binding
+        assert not requests
+
+
+async def test_only_authenticated_receipts_can_trigger_a_historical_checkpoint_lookup(tmp_path):
+    binding = partner_fixtures()["east"].binding
+    fixture = generate(binding, _TL)
+    path = f"/v1/agents/{binding.registration_id}"
+    receipt = fixture.responses[f"{path}/receipt"]
+    token = fixture.responses[f"{path}/status-token"]
+    paths = []
+
+    def serve(request):
+        paths.append(request.url.path)
+        return httpx.Response(200, content=fixture.responses[request.url.raw_path.decode()])
+
+    async with _REGISTRY.open("test", tmp_path, transport=httpx.MockTransport(serve)) as log:
+        args = {"certificate": fixture.server, "host": "jira.east.example.test", "token": token}
+        altered = receipt[:-1] + bytes([receipt[-1] ^ 1])
+        with pytest.raises(InvalidSignature):
+            await log.verify_server(receipt=altered, **args)
+        assert paths == ["/root-keys"]
+        for _ in range(2):
+            verified = await log.verify_server(receipt=receipt, **args)
+            assert verified.registration_id == binding.registration_id
+        assert paths == ["/root-keys", "/v1/log/checkpoint/history"]
+
+
+async def test_receipt_without_issuer_requires_a_unique_cached_key(tmp_path):
+    key = ec.generate_private_key(ec.SECP256R1())
+    receipt = _sign1(key, b"leaf", {395: 1})
+    policy = Registry(origin="other.test", url="https://other.test", root_keys="other.txt")
+    (tmp_path / "other.txt").write_text(_line(key.public_key()).replace(_TL, policy.origin))
+    (tmp_path / "first.txt").write_text(_line(key.public_key()))
+    registry = _REGISTRY.model_copy(update={"root_keys": tmp_path / "first.txt"})
+    async with (
+        registry.open("first", tmp_path) as log,
+        policy.open("other", tmp_path) as other,
+    ):
+        assert TrustedLog.for_receipt({"first": log}, receipt) is log
+        logs = {"first": log, "other": other}
+        with pytest.raises(ValueError, match="ambiguous"):
+            TrustedLog.for_receipt(logs, receipt)
+        named = _sign1(key, b"leaf", {395: 1, 15: {1: policy.origin}})
+        assert TrustedLog.for_receipt(logs, named) is other
+        unknown = _sign1(key, b"leaf", {395: 1, 15: {1: "untrusted.test"}})
+        with pytest.raises(ValueError, match="Unknown"):
+            TrustedLog.for_receipt(logs, unknown)
 
 
 @pytest.mark.parametrize("status", ["ACTIVE", "REVOKED", "expired", "identity-only"])
 async def test_rotated_server_token_is_checked_against_the_expected_log(tmp_path, status):
-    config = PartnerConfig.load()
-    destination = config.partners["east"]
+    config = TrustConfig.load()
+    destination = partner_fixtures()["east"]
     binding = destination.binding
     registry = config.registries[binding.registry]
     fixture = generate(binding, registry.origin)
@@ -171,20 +246,18 @@ async def test_rotated_server_token_is_checked_against_the_expected_log(tmp_path
     else:
         claims[2] = status
     async with registry.open(binding.registry, tmp_path, transport=fixture.transport()) as log:
-        checkpoint = await log.checkpoint(receipt)
         new = ec.generate_private_key(ec.SECP256R1())
         line = _line(new.public_key()).replace(_TL, registry.origin)
         fixture.responses["/root-keys"] = line.encode()
         rotated = _sign1(new, cbor2.dumps(claims), {3: STATUS_TYPE})
         args = {
-            "binding": binding,
             "receipt": receipt,
             "certificate": fixture.server,
             "host": httpx.URL(destination.url).host,
         }
         if status == "ACTIVE":
-            await checkpoint.verify_server(token=rotated, **args)
-            await checkpoint.verify_server(token=token, **args)
+            assert await log.verify_server(token=rotated, **args) == binding
+            assert await log.verify_server(token=token, **args) == binding
         else:
             with pytest.raises(ValueError, match="ACTIVE status"):
-                await checkpoint.verify_server(token=rotated, **args)
+                await log.verify_server(token=rotated, **args)

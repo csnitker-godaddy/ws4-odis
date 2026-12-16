@@ -1,0 +1,12 @@
+{
+  "registries": {
+    "east-log": {
+      "origin": "tl.east.example.test",
+      "url": "https://tl.east.example.test"
+    },
+    "west-log": {
+      "origin": "tl.west.example.test",
+      "url": "https://tl.west.example.test"
+    }
+  }
+}

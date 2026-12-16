@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     from contextlib import AsyncExitStack
 
     from odis_harness.bridge.ans import AnsSigner
-    from odis_harness.bridge.ans_log import Checkpoint
 
 
 _DEMO = Path(__file__).parent
@@ -50,52 +49,41 @@ class Registry(BaseModel, extra="forbid"):
             yield log
 
 
-class Destination(BaseModel, extra="forbid"):
-    url: str
-    binding: AnsBinding
-
-
-class PartnerConfig(BaseModel, extra="forbid"):
-    registries: dict[str, Registry]
-    partners: dict[str, Destination] = Field(min_length=1)
+class TrustConfig(BaseModel, extra="forbid"):
+    registries: dict[str, Registry] = Field(min_length=1)
+    pins: dict[str, AnsBinding] = Field(default_factory=dict)
 
     @classmethod
-    def load(cls, directory: Path = _DEMO) -> PartnerConfig:
-        config = cls.model_validate_json((directory / "ans-partners.json").read_bytes())
-        for partner in config.partners.values():
-            if partner.binding.registry not in config.registries:
-                message = f"Untrusted partner registry {partner.binding.registry!r}"
+    def load(cls, directory: Path = _DEMO) -> TrustConfig:
+        config = cls.model_validate_json((directory / "ans-trust.json").read_bytes())
+        for url, pin in config.pins.items():
+            if pin.registry not in config.registries:
+                message = f"Untrusted partner registry {pin.registry!r}"
+                raise ValueError(message)
+            if not url.startswith("https://") or str(httpx.URL(url)) != url:
+                message = "Registration pins require canonical HTTPS URLs"
                 raise ValueError(message)
         return config
 
-    async def peers(
+    async def open_logs(
         self,
         stack: AsyncExitStack,
         directory: Path,
-        names: list[str],
         *,
         transports: Mapping[str, httpx.AsyncBaseTransport] | None = None,
-    ) -> dict[str, AnsPeer]:
-        """Prepare the Bridge's public trust data before serving tool calls."""
-        if not set(names) <= self.partners.keys():
-            message = f"Choose a configured partner from {list(self.partners)}"
-            raise ValueError(message)
+    ) -> dict[str, TrustedLog]:
+        """Bootstrap shared log keys without looking up any agent."""
         logs = {}
         for alias, registry in self.registries.items():
             transport = transports[alias] if transports is not None else None
             logs[alias] = await stack.enter_async_context(
                 registry.open(alias, directory, transport=transport)
             )
-        peers = {}
-        for name in names:
-            destination = self.partners[name]
-            binding = destination.binding
-            log = logs[binding.registry]
-            receipt = await log.get(f"/v1/agents/{binding.registration_id}/receipt")
-            peers[name] = AnsPeer(
-                url=destination.url, binding=binding, checkpoint=await log.checkpoint(receipt)
-            )
-        return peers
+            await logs[alias].load_checkpoints()
+        return logs
+
+    def peer(self, url: str, logs: Mapping[str, TrustedLog]) -> AnsPeer:
+        return AnsPeer(url=url, logs=logs, expected=self.pins.get(str(httpx.URL(url))))
 
 
 class PresenterConfig(BaseModel, extra="forbid"):
@@ -113,7 +101,7 @@ def registration(directory: Path = _DEMO) -> AnsRegistration:
 @asynccontextmanager
 async def local_identity(
     directory: Path, *, tl_port: int | None = None, profile: int | None = None
-) -> AsyncIterator[tuple[AnsRegistration, AnsSigner, Checkpoint]]:
+) -> AsyncIterator[tuple[AnsRegistration, AnsSigner, TrustedLog]]:
     record = registration(directory)
     config = PresenterConfig.model_validate_json((directory / "ans-presenter.json").read_bytes())
     binding = record.binding_for(config.registry)
@@ -139,8 +127,8 @@ async def local_identity(
             binding=binding,
             profile=config.method_b_profile if profile is None else profile,
         )
-        async with source.presenting(key, certificate) as (signer, checkpoint):
-            print(f"[ANS local TL] Verified {log.origin} inclusion at tree size {checkpoint.size}")
+        async with source.presenting(key, certificate) as signer:
+            print(f"[ANS local TL] Verified inclusion against {log.origin}'s signed checkpoint")
             ttl = signer.evidence.expires_at - signer.evidence.issued_at
             print(f"[ODIS Bridge] Refreshing status in the background at half the {ttl}s lifetime")
-            yield record, signer, checkpoint
+            yield record, signer, log

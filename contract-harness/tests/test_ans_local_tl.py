@@ -13,9 +13,9 @@ import cbor2
 import httpx
 import jwt
 import pytest
-from ans_config import PartnerConfig, local_identity
+from ans_config import local_identity
 from ans_demo import main
-from ans_fixture import _certificate, _sign1
+from ans_fixture import _certificate, _sign1, partner_fixtures
 from ans_partner import Partner
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
@@ -31,7 +31,7 @@ from odis_harness.bridge import ans
 from odis_harness.bridge.ans_log import STATUS_TYPE, inclusion_root
 from odis_harness.paths import repo_root
 
-PARTNER_URL = PartnerConfig.load().partners["east"].url
+PARTNER_URL = partner_fixtures()["east"].url
 _DEMO = repo_root() / "examples" / "openshell-gated-agent"
 pytestmark = pytest.mark.enable_socket  # asyncio uses a local socket pair.
 _HOST = "registered.example.test"
@@ -150,7 +150,7 @@ async def test_registered_identity_round_trip(tmp_path, profile, capsys, monkeyp
     responses, _, _ = _registration(tmp_path, san)
     paths = _serve(monkeypatch, responses)
     async with local_identity(tmp_path, profile=profile) as (record, signer, log):
-        assert log.size == 3
+        assert log.origin == "ans-demo"
         assert signer.evidence.binding == record.binding_for("local")
         request = httpx.Request(
             "POST", PARTNER_URL, json={"issue_key": "APF-123", "fields": {"labels": ["one"]}}
@@ -373,7 +373,7 @@ async def test_status_rotation_uses_new_root_and_keeps_old_receipt(tmp_path, mon
     responses, _, claims = _registration(tmp_path, x509.DNSName(_HOST), age=160)
     refreshed = asyncio.Event()
     paths = _serve(monkeypatch, responses, refreshed)
-    async with local_identity(tmp_path, profile=2) as (_, signer, checkpoint):
+    async with local_identity(tmp_path, profile=2) as (_, signer, log):
         old = signer.evidence
         new = ec.generate_private_key(ec.SECP256R1())
         spki = new.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
@@ -388,7 +388,7 @@ async def test_status_rotation_uses_new_root_and_keeps_old_receipt(tmp_path, mon
         assert signer.evidence.status == responses[_STATUS]
         assert paths.count("/root-keys") == 2
         assert (
-            await checkpoint.verify_snapshot(
+            await log.verify_snapshot(
                 binding=old.binding,
                 receipt=old.receipt,
                 token=old.status,

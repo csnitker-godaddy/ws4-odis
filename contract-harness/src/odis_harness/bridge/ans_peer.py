@@ -13,13 +13,14 @@ import httpx
 from cryptography import x509
 
 from odis_harness.bridge.ans import read_evidence
-from odis_harness.bridge.ans_log import EVIDENCE_ERRORS
+from odis_harness.bridge.ans_log import EVIDENCE_ERRORS, TrustedLog
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 
-    from odis_harness.bridge.ans_log import Checkpoint
     from odis_harness.bridge.ans_registration import AnsBinding
+
+    Send = Callable[[httpx.Request], Awaitable[httpx.Response]]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -27,8 +28,8 @@ class AnsPeer:
     """A destination selected by the operator and matched against the Router grant."""
 
     url: str
-    binding: AnsBinding
-    checkpoint: Checkpoint
+    logs: Mapping[str, TrustedLog]
+    expected: AnsBinding | None = None
     tls: ssl.SSLContext = field(default_factory=ssl.create_default_context)
     network: httpcore.AsyncNetworkBackend | None = None
 
@@ -40,12 +41,15 @@ class AnsPeer:
             or url.userinfo
             or url.query
             or url.fragment
-            or self.binding.registry != self.checkpoint.log.registry
+            or not self.logs
+            or (self.expected is not None and self.expected.registry not in self.logs)
         ):
             message = "Expected a configured ANS registry and HTTPS destination"
             raise ValueError(message)
 
-    async def _verify(self, response: httpcore.Response, host: str) -> None:
+    async def _verify(
+        self, response: httpcore.Response, host: str, expected: AnsBinding | None
+    ) -> AnsBinding:
         stream = response.extensions.get("network_stream")
         session = stream.get_extra_info("ssl_object") if stream else None
         if (
@@ -58,12 +62,13 @@ class AnsPeer:
             raise ValueError(message)
         leaf = x509.load_der_x509_certificate(session.getpeercert(binary_form=True))
         receipt, token = read_evidence(httpx.Headers(response.headers))
-        await self.checkpoint.verify_server(
-            binding=self.binding, certificate=leaf, receipt=receipt, token=token, host=host
+        log = TrustedLog.for_receipt(self.logs, receipt)
+        return await log.verify_server(
+            binding=expected, certificate=leaf, receipt=receipt, token=token, host=host
         )
 
     @asynccontextmanager
-    async def connect(self) -> AsyncIterator[Callable[[httpx.Request], Awaitable[httpx.Response]]]:
+    async def connect(self) -> AsyncIterator[tuple[AnsBinding, Send]]:
         """HEAD and the signed request must use one TLS connection, with no reconnect."""
         url = httpx.URL(self.url)
         host = url.raw_host.decode("ascii")
@@ -82,7 +87,7 @@ class AnsPeer:
                 if not httpx.codes.is_success(head.status) or not connection.is_available():
                     message = "Partner did not accept the ANS preflight"
                     raise ValueError(message)
-                await self._verify(head, host)
+                identity = await self._verify(head, host, self.expected)
 
                 async def send(request: httpx.Request) -> httpx.Response:
                     if request.url != url or request.headers.get("host") != authority:
@@ -91,7 +96,7 @@ class AnsPeer:
                     async with connection.stream(
                         request.method, target, headers=request.headers.raw, content=request.content
                     ) as reply:
-                        await self._verify(reply, host)
+                        await self._verify(reply, host, identity)
                         return httpx.Response(
                             reply.status,
                             headers=reply.headers,
@@ -99,9 +104,10 @@ class AnsPeer:
                             request=request,
                         )
 
-                yield send
+                yield identity, send
         except (
             *EVIDENCE_ERRORS,
+            httpx.HTTPError,
             TimeoutError,
             httpcore.NetworkError,
             httpcore.TimeoutException,

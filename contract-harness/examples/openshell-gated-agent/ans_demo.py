@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     from ans_fixture import PartnerSite
 
     from odis_harness.bridge.ans import AnsSigner
-    from odis_harness.bridge.ans_log import Checkpoint
+    from odis_harness.bridge.ans_log import TrustedLog
     from odis_harness.bridge.ans_peer import AnsPeer
     from odis_harness.bridge.ans_registration import AnsRegistration
     from odis_harness.bundle import Family
@@ -150,11 +150,12 @@ class JiraPresenter:
             )
         request = httpx.Request("POST", self.peer.url, json=action.model_dump())
         try:
-            async with self.peer.connect() as send:
+            async with self.peer.connect() as (identity, send):
                 print(
-                    f"[ODIS Bridge] Verified partner {self.peer.binding.ans_name} "
-                    f"via {self.peer.checkpoint.log.origin} on this TLS connection"
+                    f"[ODIS Bridge] Verified partner {identity.ans_name} "
+                    f"via {self.peer.logs[identity.registry].origin} on this TLS connection"
                 )
+                print(f"              Partner agentId={identity.registration_id}")
                 if self.context.bundle.expired() or not self.record.current():
                     message = "Grant or registration expired during partner authentication"
                     raise VendorUnreachable(message)
@@ -259,9 +260,9 @@ async def main() -> int:
             if args.local_tl is None:
                 print("[ANS fixture] Generated caller key, status token and one-entry log")
                 record = registration()
-                signer, checkpoint = await issue_identity(record.binding_for("local"))
+                signer, caller_log = await issue_identity(record.binding_for("local"))
             else:
-                record, signer, checkpoint = await stack.enter_async_context(
+                record, signer, caller_log = await stack.enter_async_context(
                     local_identity(args.local_tl, tl_port=args.tl_port, profile=args.profile)
                 )
             sites = await partner_sites(stack, args.partner_tl, args.partner)
@@ -276,21 +277,21 @@ async def main() -> int:
             parser.exit(2, f"Invalid ANS configuration or log evidence: {reason}\n")
         binding = signer.evidence.binding
         print(f"[ODIS registration] {record.agent_id} → {binding.ans_name}")
-        print(f"[ANS caller] TL={checkpoint.log.origin}  agentId={binding.registration_id}")
+        print(f"[ANS caller] TL={caller_log.origin}  agentId={binding.registration_id}")
         for site in sites:
-            rc = await _run(record, signer, checkpoint, site)
+            rc = await _run(record, signer, caller_log, site)
             if rc:
                 return rc
     return 0
 
 
 async def _run(
-    record: AnsRegistration, signer: AnsSigner, checkpoint: Checkpoint, site: PartnerSite
+    record: AnsRegistration, signer: AnsSigner, caller_log: TrustedLog, site: PartnerSite
 ) -> int:
-    print(f"[ANS partner] {site.peer.url}  agentId={site.peer.binding.registration_id}")
+    print(f"[ODIS destination] {site.peer.url}")
     partner = Partner(
         signer.evidence.binding,
-        checkpoint,
+        caller_log,
         url=site.peer.url,
         headers=site.headers,
         profile=signer.profile,

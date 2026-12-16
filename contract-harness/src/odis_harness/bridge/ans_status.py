@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from cryptography import x509
     from cryptography.hazmat.primitives.asymmetric import ec
 
-    from odis_harness.bridge.ans_log import Checkpoint, TrustedLog
+    from odis_harness.bridge.ans_log import TrustedLog
     from odis_harness.bridge.ans_registration import AnsBinding
 
 _LOG = structlog.get_logger(__name__)
@@ -38,7 +38,7 @@ class AnsIdentity:
     @asynccontextmanager
     async def presenting(
         self, key: ec.EllipticCurvePrivateKey, certificate: x509.Certificate
-    ) -> AsyncIterator[tuple[AnsSigner, Checkpoint]]:
+    ) -> AsyncIterator[AnsSigner]:
         if self.log.registry != self.binding.registry:
             message = "Caller binding belongs to a different registry"
             raise ValueError(message)
@@ -46,8 +46,7 @@ class AnsIdentity:
         status_path = f"{path}/status-token"
         token = await self.log.get(status_path)
         receipt = await self.log.get(f"{path}/receipt")
-        checkpoint = await self.log.checkpoint(receipt)
-        evidence = await checkpoint.verify_snapshot(
+        evidence = await self.log.verify_snapshot(
             binding=self.binding,
             certificate=certificate,
             receipt=receipt,
@@ -56,14 +55,14 @@ class AnsIdentity:
         )
         signer = AnsSigner(key=key, evidence=evidence, profile=self.profile)
         async with asyncio.TaskGroup() as tasks:
-            refresh = tasks.create_task(self._maintain(signer, checkpoint, status_path))
+            refresh = tasks.create_task(self._maintain(signer, status_path))
             try:
-                yield signer, checkpoint
+                yield signer
             finally:
                 signer.withdraw()
                 refresh.cancel()
 
-    async def _maintain(self, signer: AnsSigner, checkpoint: Checkpoint, path: str) -> None:
+    async def _maintain(self, signer: AnsSigner, path: str) -> None:
         """Rotate status only. The receipt proves inclusion for this registration."""
         delay = 0.0
         while True:
@@ -72,7 +71,7 @@ class AnsIdentity:
             await asyncio.sleep(max(delay, midpoint - time.time()))
             try:
                 token = await self.log.get(path)
-                updated = await checkpoint.verify_snapshot(
+                updated = await self.log.verify_snapshot(
                     binding=self.binding,
                     certificate=current.certificate,
                     receipt=current.receipt,

@@ -11,12 +11,13 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
+import ans_fixture
 import httpx
 import jwt
 import pytest
-from ans_config import PartnerConfig, registration
+from ans_config import TrustConfig, registration
 from ans_demo import DemoPolicy, JiraPresenter
-from ans_fixture import generate, issue_identity, partner_sites
+from ans_fixture import generate, issue_identity, partner_fixtures, partner_sites
 from ans_partner import PATH, Partner
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -25,7 +26,8 @@ from starlette.applications import Starlette
 from starlette.responses import Response
 from starlette.routing import Route
 
-from odis_harness.bridge.ans import AnsSigner, read_evidence
+from odis_harness.bridge.ans import AnsSigner, evidence_headers, read_evidence
+from odis_harness.bridge.ans_log import TrustedLog
 from odis_harness.cli.builders import VendorClientContext
 from odis_harness.mcp_forwarder.identity import CallerIdentity
 from odis_harness.mcp_forwarder.router import McpRefusal
@@ -34,7 +36,8 @@ from odis_harness.mcp_forwarder.vendor_client import TRACE_HEADER_NAME, VendorUn
 from tests import factories
 
 pytestmark = pytest.mark.enable_socket  # asyncio uses a local socket pair.
-PARTNER_URL = PartnerConfig.load().partners["east"].url
+_EAST = partner_fixtures()["east"]
+PARTNER_URL = _EAST.url
 _RECORD = registration()
 _BINDING = _RECORD.binding_for("local")
 _CALLER = CallerIdentity.verified(SUBJECT)
@@ -327,38 +330,45 @@ async def test_only_router_approved_updates_are_signed(opa_binary, capsys, site)
         assert len(partner.accepted) == 1
 
 
-async def test_same_caller_can_reach_two_independent_logs():
-    signer, checkpoint = await issue_identity(_BINDING)
+async def test_same_caller_can_reach_two_independent_logs(capsys):
+    signer, caller_log = await issue_identity(_BINDING)
     async with AsyncExitStack() as stack:
         east, west = await partner_sites(stack, None, ["east", "west"])
-        assert east.peer.checkpoint.log.origin != west.peer.checkpoint.log.origin
-        for site in (east, west):
+        assert east.peer.logs is west.peer.logs
+        assert east.peer.expected is west.peer.expected is None
+        for name, site in (("east", east), ("west", west)):
             port = free_loopback_port()
             url = str(httpx.URL(site.peer.url).copy_with(port=port))
-            partner = Partner(_BINDING, checkpoint, url=url, headers=site.headers)
+            partner = Partner(_BINDING, caller_log, url=url, headers=site.headers)
             adapter = JiraPresenter(_context(url), _RECORD, signer, replace(site.peer, url=url))
             async with serving_http(partner.app, port=port, ssl_certfile=str(site.pem)):
                 result = await adapter.call_tool("update_issue", _ACTION, correlation_id="local")
             assert not result.is_error
             assert partner.labels == ["one"]
             assert partner.accepted.keys() == adapter.calls.keys()
+            identity = partner_fixtures()[name].binding
+            trace = capsys.readouterr().out
+            assert f"Verified partner {identity.ans_name} via tl.{name}.example.test" in trace
+            assert f"Partner agentId={identity.registration_id}" in trace
 
 
-@pytest.mark.parametrize("problem", ["id", "name", "log", "hostname", "leaf", "missing", "invalid"])
+@pytest.mark.parametrize(
+    "problem", ["id", "name", "log", "untrusted", "hostname", "leaf", "missing", "invalid"]
+)
 async def test_failed_partner_identity_never_receives_proof_or_body(site, tmp_path, problem):
-    signer, checkpoint = await issue_identity(_BINDING)
+    signer, caller_log = await issue_identity(_BINDING)
     peer = site.peer
     pem = site.pem
-    binding = peer.binding
+    binding = _EAST.binding
     headers = site.headers.copy()
     if problem == "id":
-        peer = replace(peer, binding=binding.model_copy(update={"registration_id": uuid4()}))
+        peer = replace(peer, expected=binding.model_copy(update={"registration_id": uuid4()}))
     elif problem == "name":
-        peer = replace(peer, binding=binding.model_copy(update={"ans_name": "ans://other.test"}))
+        peer = replace(peer, expected=binding.model_copy(update={"ans_name": "ans://other.test"}))
     elif problem == "log":
-        # Even the same name and UUID registered under a different key must fail.
-        _, other = await issue_identity(binding)
-        peer = replace(peer, checkpoint=other)
+        peer = replace(peer, expected=binding.model_copy(update={"registry": "west-log"}))
+    elif problem == "untrusted":
+        peer = replace(peer, logs={"west-log": peer.logs["west-log"]})
     elif problem == "hostname":
         peer = replace(peer, url=peer.url.replace("jira.east", "jira.west"))
     elif problem == "leaf":
@@ -369,7 +379,7 @@ async def test_failed_partner_identity_never_receives_proof_or_body(site, tmp_pa
         headers.pop("X-SCITT-Receipt")
     elif problem == "invalid":
         headers["X-ANS-Status-Token"] = "invalid"
-    partner = Partner(_BINDING, checkpoint, url=peer.url, headers=headers)
+    partner = Partner(_BINDING, caller_log, url=peer.url, headers=headers)
     adapter = JiraPresenter(_context(peer.url), _RECORD, signer, peer)
     async with serving_http(partner.app, port=httpx.URL(peer.url).port, ssl_certfile=str(pem)):
         with pytest.raises(VendorUnreachable):
@@ -383,13 +393,12 @@ async def test_registration_host_and_server_certificate_are_independent_checks(s
     peer = site.peer
     receipt, token = read_evidence(httpx.Headers(site.headers))
     leaf = x509.load_pem_x509_certificate(site.pem.read_bytes())
+    log = TrustedLog.for_receipt(peer.logs, receipt)
     with pytest.raises(ValueError, match="host"):
-        await peer.checkpoint.verify_server(
-            binding=peer.binding, receipt=receipt, token=token, certificate=leaf, host="other.test"
-        )
+        await log.verify_server(receipt=receipt, token=token, certificate=leaf, host="other.test")
     with pytest.raises(ValueError, match="certificate"):
-        await peer.checkpoint.verify_snapshot(
-            binding=peer.binding, receipt=receipt, token=token, certificate=leaf
+        await log.verify_snapshot(
+            binding=_EAST.binding, receipt=receipt, token=token, certificate=leaf
         )
 
 
@@ -427,12 +436,70 @@ async def test_peer_evidence_must_be_present_on_the_same_connection(site, proble
         assert not adapter.calls
 
 
-def test_partner_registry_must_be_explicitly_trusted(tmp_path):
-    config = PartnerConfig.load().model_dump(mode="json")
-    config["partners"]["east"]["binding"]["registry"] = "unconfigured"
-    (tmp_path / "ans-partners.json").write_text(json.dumps(config))
+def test_partner_pin_cannot_add_a_trusted_log(tmp_path):
+    config = TrustConfig.load().model_dump(mode="json")
+    config["pins"][PARTNER_URL] = _EAST.binding.model_dump(mode="json")
+    config["pins"][PARTNER_URL]["registry"] = "unconfigured"
+    (tmp_path / "ans-trust.json").write_text(json.dumps(config))
     with pytest.raises(ValueError, match="Untrusted partner registry"):
-        PartnerConfig.load(tmp_path)
+        TrustConfig.load(tmp_path)
+
+
+async def test_registration_pin_applies_only_to_its_authorized_url(tmp_path, site):
+    url = site.peer.url
+    config = TrustConfig.load().model_dump(mode="json")
+    config["pins"][url] = _EAST.binding.model_dump(mode="json")
+    (tmp_path / "ans-trust.json").write_text(json.dumps(config))
+    trust = TrustConfig.load(tmp_path)
+    pinned = trust.peer(url, site.peer.logs)
+    assert pinned.expected == _EAST.binding
+    assert trust.peer(url + "/other", site.peer.logs).expected is None
+    peer = replace(pinned, network=site.peer.network, tls=site.peer.tls)
+    signer, log = await issue_identity(_BINDING)
+    partner = Partner(_BINDING, log, url=url, headers=site.headers)
+    async with serving_http(partner.app, port=httpx.URL(url).port, ssl_certfile=str(site.pem)):
+        adapter = JiraPresenter(_context(url), _RECORD, signer, peer)
+        result = await adapter.call_tool("update_issue", _ACTION, correlation_id="local")
+        assert not result.is_error
+        assert partner.accepted.keys() == adapter.calls.keys()
+
+
+async def test_response_must_keep_the_identity_verified_before_signing(site, monkeypatch, tmp_path):
+    # Two trusted logs independently attest the same HTTPS server and name.
+    leaf = x509.load_pem_x509_certificate(site.pem.read_bytes())
+    other = _EAST.binding.model_copy(update={"registry": "west-log", "registration_id": uuid4()})
+    registry = TrustConfig.load().registries[other.registry]
+    with monkeypatch.context() as patch:
+        patch.setattr(ans_fixture, "_certificate", lambda _: (None, leaf))
+        fixture = generate(other, registry.origin)
+    path = f"/v1/agents/{other.registration_id}"
+    receipt = fixture.responses[f"{path}/receipt"]
+    token = fixture.responses[f"{path}/status-token"]
+    url = httpx.URL(site.peer.url)
+    seen = []
+
+    async def reply(request):
+        seen.append(request.method)
+        if request.method == "HEAD":
+            return Response(headers=site.headers)
+        return Response("changed identity", headers=evidence_headers(receipt, token))
+
+    app = Starlette(routes=[Route(PATH, reply, methods=["HEAD", "POST"])])
+    signer, _ = await issue_identity(_BINDING)
+    async with (
+        registry.open(other.registry, tmp_path, transport=fixture.transport()) as west,
+        serving_http(app, port=url.port, ssl_certfile=str(site.pem)),
+    ):
+        peer = replace(site.peer, logs={**site.peer.logs, other.registry: west})
+        verified = await west.verify_server(
+            certificate=leaf, receipt=receipt, token=token, host=url.host
+        )
+        assert verified == other
+        adapter = JiraPresenter(_context(str(url)), _RECORD, signer, peer)
+        with pytest.raises(VendorUnreachable):
+            await adapter.call_tool("update_issue", _ACTION, correlation_id="private")
+    assert seen == ["HEAD", "POST"]
+    assert list(adapter.calls.values()) == [("private", None)]
 
 
 async def test_approval_is_rechecked_after_partner_authentication(monkeypatch, site):

@@ -28,11 +28,10 @@ from cryptography.x509.oid import ExtendedKeyUsageOID
 from jwt.utils import raw_to_der_signature
 
 from odis_harness.bridge.ans import METHOD_B_V1, METHOD_B_V2, AnsEvidence
+from odis_harness.bridge.ans_registration import AnsBinding
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-
-    from odis_harness.bridge.ans_registration import AnsBinding
 
 STATUS_TYPE = "application/ans-status-token+cbor"
 COSE_SIGN1 = 18
@@ -42,6 +41,7 @@ _KID_SIZE = 4
 _VALID_IDENTITY_CERTS = 6
 _VALID_SERVER_CERTS = 7
 _MAX_TREE_SIZE = (1 << 63) - 1
+_MAX_CHECKPOINTS = 128
 _REFRESH_COOLDOWN = 300
 _LOG = structlog.get_logger(__name__)
 EVIDENCE_ERRORS = (
@@ -71,15 +71,6 @@ def _sign1(raw: bytes) -> cbor2.CBORTag:
         message = "Expected COSE Sign1"
         raise ValueError(message)
     return tag
-
-
-def receipt_tree_size(receipt: bytes) -> int:
-    """An untrusted lookup hint. Verification checks the signed tree head and path."""
-    size = _sign1(receipt).value[1][396][-1]
-    if type(size) is not int or not 1 <= size <= _MAX_TREE_SIZE:
-        message = "Invalid receipt tree size"
-        raise ValueError(message)
-    return size
 
 
 def _check_signing_usage(certificate: x509.Certificate) -> None:
@@ -162,12 +153,13 @@ def inclusion_root(leaf: bytes, size: int, index: int, path: Sequence[bytes]) ->
 
 @dataclass(kw_only=True)
 class TrustedLog:
-    """All registrations in this registry share one additive key cache."""
+    """Registrations on a log share its verification keys and signed tree roots."""
 
     registry: str
     origin: str
     client: httpx.AsyncClient
     _keys: dict[bytes, ec.EllipticCurvePublicKey] = field(default_factory=dict, init=False)
+    _roots: dict[int, bytes] = field(default_factory=dict, init=False)
     _refresh: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     _retry_at: float = field(default=0, init=False)
 
@@ -222,47 +214,70 @@ class TrustedLog:
             raise ValueError(message)
         return self._keys[kid]
 
-    async def checkpoint(self, receipt: bytes) -> Checkpoint:
-        size = receipt_tree_size(receipt)
-        history = await self.get(
-            f"/v1/log/checkpoint/history?fromSize={size}&toSize={size}&limit=1"
-        )
-        return await Checkpoint.from_history(self, history)
+    def has_key(self, kid: bytes) -> bool:
+        return kid in self._keys
 
+    @staticmethod
+    def for_receipt(logs: Mapping[str, TrustedLog], receipt: bytes) -> TrustedLog:
+        """The unverified header can select a configured log, never a new trust source."""
+        headers = _decode(_sign1(receipt).value[0])
+        if not isinstance(headers, Mapping) or not isinstance(headers.get(15, {}), Mapping):
+            message = "Invalid receipt headers"
+            raise TypeError(message)
+        claims = headers.get(15, {})
+        if 1 in claims:
+            matches = [log for log in logs.values() if log.origin == claims[1]]
+        else:
+            matches = [log for log in logs.values() if log.has_key(headers[4])]
+        if len(matches) != 1:
+            message = "Unknown or ambiguous receipt issuer"
+            raise ValueError(message)
+        return matches[0]
 
-@dataclass(frozen=True)
-class Checkpoint:
-    """A signed tree head for one receipt size, independent of the current TL key."""
-
-    log: TrustedLog
-    size: int
-    root: bytes
-
-    @classmethod
-    async def from_history(cls, log: TrustedLog, history: bytes) -> Checkpoint:
+    async def load_checkpoints(self, size: int | None = None) -> None:
+        """Prime recent tree roots at startup, or retrieve one missing historical root."""
+        query = "order=DESC&limit=10" if size is None else f"fromSize={size}&toSize={size}&limit=1"
+        history = await self.get(f"/v1/log/checkpoint/history?{query}")
         checkpoints = json.loads(history)["checkpoints"]
-        if len(checkpoints) != 1:
+        if size is not None and len(checkpoints) != 1:
             message = "Expected one checkpoint for the receipt's tree size"
             raise ValueError(message)
-        checkpoint = checkpoints[0]
+        for checkpoint in reversed(checkpoints):
+            signed_size, digest = await self._verify_checkpoint(checkpoint)
+            if size is not None and signed_size != size:
+                message = "Signed checkpoint does not match the requested tree size"
+                raise ValueError(message)
+            if signed_size not in self._roots and len(self._roots) >= _MAX_CHECKPOINTS:
+                self._roots.pop(next(iter(self._roots)))
+            if self._roots.setdefault(signed_size, digest) != digest:
+                message = "Conflicting signed checkpoints for the same tree size"
+                raise ValueError(message)
+
+    async def _verify_checkpoint(self, checkpoint: Mapping[str, object]) -> tuple[int, bytes]:
         body = checkpoint["checkpointText"]
-        if not isinstance(body, str):
-            message = "Expected signed checkpoint text"
+        signatures = checkpoint["signatures"]
+        if not isinstance(body, str) or not isinstance(signatures, list):
+            message = "Expected signed checkpoint text and signatures"
             raise TypeError(message)
-        origin, size, root = body.splitlines()
-        if origin != log.origin:
+        origin, signed_size, root = body.splitlines()
+        if origin != self.origin:
             message = "Checkpoint origin does not match the configured TL"
             raise ValueError(message)
-        for entry in checkpoint["signatures"]:
+        for entry in signatures:
             if entry["signatureType"] not in ("c2sp", "C2SP") or entry["signerName"] != origin:
                 continue
             signature = base64.b64decode(entry["rawSignature"], validate=True)
             try:
-                key = await log.key(signature[:_KID_SIZE])
+                key = await self.key(signature[:_KID_SIZE])
                 key.verify(signature[_KID_SIZE:], body.encode("ascii"), ec.ECDSA(hashes.SHA256()))
             except (InvalidSignature, ValueError):
                 continue
-            return cls(log, int(size), base64.b64decode(root, validate=True))
+            digest = base64.b64decode(root, validate=True)
+            size = int(signed_size)
+            if not 0 <= size <= _MAX_TREE_SIZE or len(digest) != _SHA256_SIZE:
+                message = "Invalid signed checkpoint size or hash"
+                raise ValueError(message)
+            return size, digest
         message = "No valid TL checkpoint signature from the configured log"
         raise ValueError(message)
 
@@ -275,21 +290,24 @@ class Checkpoint:
         if headers[1] != ES256 or not isinstance(payload, bytes):
             message = "Unexpected COSE envelope or signing key"
             raise ValueError(message)
-        key = await self.log.key(headers[4])
+        key = await self.key(headers[4])
         signed = cbor2.dumps(["Signature1", protected, b"", payload])
         key.verify(raw_to_der_signature(signature, key.curve), signed, ec.ECDSA(hashes.SHA256()))
         claims = headers.get(15, {})
-        if not isinstance(claims, Mapping) or claims.get(1, self.log.origin) != self.log.origin:
+        if not isinstance(claims, Mapping) or claims.get(1, self.origin) != self.origin:
             message = "COSE issuer does not match the trusted log"
             raise ValueError(message)
         if receipt:
             path = proof[396]
-            # The receipt's path and advisory root are unsigned. Use the trusted root.
-            if (
-                headers[395] != 1
-                or path[-1] != self.size
-                or inclusion_root(payload, path[-1], path[-2], path[-3]) != self.root
-            ):
+            size = path[-1]
+            if headers[395] != 1 or type(size) is not int or not 1 <= size <= _MAX_TREE_SIZE:
+                message = "Invalid receipt tree"
+                raise ValueError(message)
+            # The path and size are unsigned. Only a matching signed root proves inclusion.
+            computed = inclusion_root(payload, size, path[-2], path[-3])
+            if size not in self._roots:
+                await self.load_checkpoints(size)
+            if computed != self._roots[size]:
                 message = "Receipt does not match the TL checkpoint"
                 raise ValueError(message)
         elif headers[3] != STATUS_TYPE:
@@ -300,13 +318,13 @@ class Checkpoint:
     async def _verify_binding(
         self,
         *,
-        binding: AnsBinding,
+        binding: AnsBinding | None,
         receipt: bytes,
         token: bytes,
         certificate: x509.Certificate,
         server_host: str | None = None,
     ) -> tuple[AnsEvidence, str]:
-        if binding.registry != self.log.registry:
+        if binding is not None and binding.registry != self.registry:
             message = "ANS binding belongs to a different registry"
             raise ValueError(message)
         envelope = json.loads(await self._verify_sign1(receipt, receipt=True))
@@ -327,6 +345,10 @@ class Checkpoint:
         host = host.lower()
         version = f"v{agent['version']}." if "version" in agent else ""
         name = f"ans://{version}{host}"
+        if binding is None:
+            binding = AnsBinding(
+                registry=self.registry, ans_name=name, registration_id=event["ansId"]
+            )
         evidence = AnsEvidence(
             binding=binding,
             certificate=certificate,
@@ -356,19 +378,20 @@ class Checkpoint:
     async def verify_server(
         self,
         *,
-        binding: AnsBinding,
+        binding: AnsBinding | None = None,
         receipt: bytes,
         token: bytes,
         certificate: x509.Certificate,
         host: str,
-    ) -> None:
+    ) -> AnsBinding:
         """Bind the peer evidence to the TLS-verified leaf and intended DNS name."""
         if not host:
             message = "Expected a TLS server hostname"
             raise ValueError(message)
-        await self._verify_binding(
+        evidence, _ = await self._verify_binding(
             binding=binding, receipt=receipt, token=token, certificate=certificate, server_host=host
         )
+        return evidence.binding
 
     async def verify_snapshot(
         self,
