@@ -8,11 +8,8 @@ import time
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-import cbor2
 import jwt
-from ans_fixture import ANS_NAME, verify_snapshot
 from cryptography import x509
-from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric import ec
 from jwt.algorithms import ECAlgorithm
 from openshell_demo import VENDOR_PORT
@@ -21,17 +18,20 @@ from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 
-if TYPE_CHECKING:
-    from uuid import UUID
+from odis_harness.bridge.ans import METHOD_B_V1, METHOD_B_V2
+from odis_harness.bridge.ans_log import EVIDENCE_ERRORS
 
+if TYPE_CHECKING:
     from starlette.requests import Request
+
+    from odis_harness.bridge.ans_log import TrustedLog
+    from odis_harness.bridge.ans_registration import AnsBinding
 
 PATH = "/update_issue"
 PARTNER_URL = f"https://127.0.0.1:{VENDOR_PORT}{PATH}"
 _MAX_HEADER = 8192
 _MAX_JTI = 128
 _FRESHNESS = 120
-_PROFILE = 2
 
 
 def _digest(value: bytes) -> str:
@@ -81,11 +81,12 @@ class IssueUpdate(BaseModel, extra="forbid"):
 
 
 class Partner:
-    """Only the expected registration and the log public key are provisioned here."""
+    """Only the expected registration and public log trust data are provisioned here."""
 
-    def __init__(self, agent_id: UUID, log_key: ec.EllipticCurvePublicKey) -> None:
-        self.agent_id = agent_id
-        self.log_key = log_key
+    def __init__(self, binding: AnsBinding, log: TrustedLog, *, profile: int = METHOD_B_V2) -> None:
+        self.binding = binding
+        self.log = log
+        self.profile = profile
         self.seen: set[str] = set()
         self.accepted: dict[str, str] = {}
         self.requests = 0
@@ -96,23 +97,14 @@ class Partner:
         self.requests += 1
         body = await request.body()
         try:
-            jti = self._verify(request, body)
-        except (
-            ValueError,
-            TypeError,
-            LookupError,
-            cbor2.CBORError,
-            jwt.PyJWTError,
-            InvalidSignature,
-            UnsupportedAlgorithm,
-            x509.ExtensionNotFound,
-        ):
+            jti, ans_name = self._verify(request, body)
+        except (*EVIDENCE_ERRORS, jwt.PyJWTError):
             print("[partner] Rejected the ANS proof or evidence")
             return PlainTextResponse("Invalid ANS proof", status_code=401)
-        print(f"[partner] Verified SCITT receipt, ACTIVE status and certificate for {ANS_NAME}")
-        print(
-            "[partner] Verified ES256 proof, registration ID, method, URL, body and status digest"
-        )
+        print(f"[partner] Verified SCITT receipt, ACTIVE status and certificate for {ans_name}")
+        print("[partner] Verified ES256 proof, method, URL and body digest")
+        if self.profile == METHOD_B_V2:
+            print("[partner] Verified signed registration ID and status digest")
         # Local partner policy only grants this registration access to one ticket.
         try:
             action = IssueUpdate.model_validate_json(body)
@@ -127,7 +119,7 @@ class Partner:
         self.accepted[jti] = request_id
         return PlainTextResponse("partner updated APF-123", headers={"X-Request-ID": request_id})
 
-    def _verify(self, request: Request, body: bytes) -> str:
+    def _verify(self, request: Request, body: bytes) -> tuple[str, str]:
         if (
             "authorization" in request.headers
             or str(request.url) != PARTNER_URL
@@ -143,22 +135,29 @@ class Partner:
             algorithms=["ES256"],
             options={"verify_iat": False, "require": ["iat", "jti"]},
         )
-        evidence = verify_snapshot(
+        profile = claims.get("ans_profile", METHOD_B_V1)
+        if type(profile) is not int or profile != self.profile:
+            message = "Unexpected ANS Method B revision"
+            raise ValueError(message)
+        evidence = self.log.verify_snapshot(
+            binding=self.binding,
+            profile=self.profile,
             receipt=base64.b64decode(_header(request, "X-SCITT-Receipt"), validate=True),
             token=base64.b64decode(_header(request, "X-ANS-Status-Token"), validate=True),
             certificate=leaf,
-            log_key=self.log_key,
         )
         now = int(time.time())
         jti = claims["jti"]
         if (
             claims.get("htm") != request.method
             or claims.get("htu") != PARTNER_URL
-            or type(claims.get("ans_profile")) is not int
-            or claims["ans_profile"] != _PROFILE
-            or evidence.agent_id != self.agent_id
-            or claims.get("ans_agent_id") != str(evidence.agent_id)
-            or claims.get("ans_status_digest") != _digest(evidence.status)
+            or (
+                self.profile == METHOD_B_V2
+                and (
+                    claims.get("ans_agent_id") != str(self.binding.registration_id)
+                    or claims.get("ans_status_digest") != _digest(evidence.status)
+                )
+            )
             or claims.get("ans_content_digest") != _digest(body)
             or "ath" in claims
             or type(claims["iat"]) is not int
@@ -171,4 +170,4 @@ class Partner:
             raise ValueError(message)
         # One event loop, no await between checking and consuming the proof.
         self.seen.add(jti)
-        return jti
+        return jti, self.binding.ans_name

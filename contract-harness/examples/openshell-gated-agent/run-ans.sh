@@ -4,8 +4,11 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 export PATH="$PWD/build/ans-local/bin:$PATH"
 demo=examples/openshell-gated-agent
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+    exec uv run --locked "$demo/ans_demo.py" --help
+fi
 
-for tool in podman openshell openshell-gateway openshell-driver-podman opa vault uv; do
+for tool in podman openshell openshell-gateway openshell-driver-podman opa vault uv go; do
     command -v "$tool" >/dev/null || { echo "Missing $tool. See $demo/README.md." >&2; exit 1; }
 done
 socket=$(podman machine inspect --format '{{.ConnectionInfo.PodmanSocket.Path}}')
@@ -14,9 +17,7 @@ if [[ ! -S "$socket" ]]; then
     exit 1
 fi
 uv sync --locked --quiet
-if [[ ! -x vault-plugin/dist/apf-bundle-issuer ]]; then
-    (cd vault-plugin && go build -o dist/apf-bundle-issuer .)
-fi
+(cd vault-plugin && go build -o dist/apf-bundle-issuer .)
 podman build --quiet --pull=missing -t localhost/odis-ans-agent:local \
     -f "$demo/sandbox/Containerfile" "$demo/sandbox" >/dev/null
 
@@ -27,6 +28,7 @@ export XDG_CONFIG_HOME="$run/config" XDG_STATE_HOME="$run/state"
 export XDG_DATA_HOME="$PWD/build/ans-local/data" XDG_CACHE_HOME="$run/cache"
 export OPENSHELL_PODMAN_SOCKET="$socket"
 unset OPENSHELL_GATEWAY OPENSHELL_GATEWAY_ENDPOINT
+# shellcheck disable=SC2329  # Bash invokes this function through the EXIT trap.
 cleanup() {
     if [[ -n "${gateway_pid:-}" ]]; then
         kill "$gateway_pid" 2>/dev/null || true
@@ -46,14 +48,14 @@ if ! openshell gateway add https://127.0.0.1:17670 --local --name openshell >"$r
     cat "$run/register.log" >&2
     exit 1
 fi
-for attempt in {1..40}; do
+for _ in {1..40}; do
     kill -0 "$gateway_pid" 2>/dev/null || break
     if openshell status 2>/dev/null | grep -q 'Connected'; then
         mkdir -p build/ans-local
         trace=build/ans-local/last-run.txt
         {
             echo "[OpenShell] Local Podman gateway ready"
-            .venv/bin/python -u "$demo/ans_demo.py"
+            .venv/bin/python -u "$demo/ans_demo.py" "$@"
         } | tee "$trace"
         echo "Full demo output saved to $PWD/$trace"
         exit 0

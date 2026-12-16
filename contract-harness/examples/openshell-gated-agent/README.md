@@ -30,39 +30,119 @@ allowed call (`update_issue(APF-123)`, labels-only) and a denied one (`update_is
 
 ## Run the ANS signer locally on macOS
 
-From `contract-harness`, with the default Podman machine running, use
+An OpenShell agent asks the ODIS Router to update two issues. The Router allows
+a label change on `APF-123`. The [Bridge presenter](ans_demo.py) signs the final
+HTTPS request with the agent's ANS identity key. The [partner](ans_partner.py)
+verifies the proof and log evidence, applies its own access policy and updates the
+ticket in memory. The Router denies `OTHER-1` before signing.
+
+From `contract-harness`, with the default Podman machine running, choose one mode.
 
 ```bash
+# Generate the key, receipt and status token locally. No ANS services.
 bash examples/openshell-gated-agent/run-ans.sh
+
+# Use an existing registration and a running local transparency log (setup below).
+bash examples/openshell-gated-agent/run-ans.sh --local-tl
 ```
 
-The terminal shows both calls as they happen. Each run replaces
-`build/ans-local/last-run.txt` with the same trace. It includes the public registration
-ID, proof ID and local audit IDs. It omits the bearer, raw proofs and private keys.
+The launcher needs `uv`, Go, Vault, OPA and matching OpenShell CLI, gateway and
+Podman driver binaries. On Apple Silicon, unpack the `openshell`,
+`openshell-gateway` and `openshell-driver-podman` Darwin archives from the
+[OpenShell release](https://github.com/ai-openshell/openshell/releases/tag/v0.1.12)
+onto your PATH or into `build/ans-local/bin`. Tested with OpenShell 0.1.12,
+Podman 5.7.1 and Python 3.12. Leave loopback ports 17670,
+8088 and 8099 free. The temporary gateway is removed on exit. The image is cached.
 
-The launcher uses `uv`, Go for the Vault plugin build, Vault, OPA and matching OpenShell
-CLI, gateway and Podman driver binaries. It looks in `build/ans-local/bin` first.
-Tested with OpenShell 0.1.12, Podman 5.7.1 and Python 3.12. Leave loopback ports 17670,
-8088 and 8099 free. The launcher creates a temporary mTLS gateway and removes it on exit.
-The sandbox image is cached locally.
+Each run saves its trace to `build/ans-local/last-run.txt`. The local audit joins
+the Router correlation ID, proof ID (`jti`) and partner request ID. A passing run ends with
 
-1. The agent runs inside OpenShell. It checks that a direct connection to the partner
-   fails, then connects to the ODIS Router over MCP with a short-lived test bearer.
-2. The Router verifies the bearer and uses OPA to apply a Vault-signed grant. It
-   allows a label update on `APF-123`. The [Bridge presenter](ans_demo.py) uses
-   [AnsSigner](../../src/odis_harness/bridge/ans.py) to sign the final HTTPS request
-   with the registration's key. The key stays outside the sandbox.
-3. The [local partner](ans_partner.py) receives the certificate in the DPoP proof,
-   the SCITT receipt and the status token over HTTPS. It checks them against the
-   trusted log public key and expected registration, verifies the Method B revision 2
-   proof, applies its own policy and updates the simulated ticket in memory.
-4. The Router denies `OTHER-1` before signing. The demo compares the Router audit
-   records with the signed proof ID (`jti`) and the partner's request ID. A passing run
-   has exactly one signature and one partner request.
+```text
+PASS — 2 tool calls, 1 signature, 1 verified HTTPS request, 1 Router denial
+```
 
-The demo creates a registration and one-entry transparency log locally. The workload
-to ANS mapping is configured in the demo. Passport attestation, Agent Registration
-Record lookup and enrollment through a Registration Authority are outside this run.
+### How the registration selects the signer
+
+[agent-registration.json](agent-registration.json) illustrates
+[ODIS #46](https://github.com/cosai-oasis/ws4-odis/issues/46) using the
+[proposed §6.1 extension format](https://github.com/cosai-oasis/ws4-odis/pull/38).
+Each entry in `extensions.ans-v1.bindings` associates the internal agent with
+a public ANS name, registration UUID and registry environment. The field names
+are proposed. This presenter requires exactly one binding in its selected environment.
+
+[ans-presenter.json](ans-presenter.json) selects the environment, issuing RA,
+loopback TL port, pinned log keys, identity certificate and key files, and Method B
+revision. Paths are relative to the configuration directory. These files stay
+on the host. OpenShell only permits MCP traffic to the Router.
+
+The verified bearer subject and Vault-signed grant must match the registered
+agent. The Router runs OPA and enforces the grant's action limits. The partner
+gets the public proof and evidence. The bearer, internal identifiers and ANS
+private key stay on the caller's side.
+
+The harness uses a trusted local snapshot of the ODIS record and a short-lived
+test bearer. It does not implement a registration service, authenticated record
+refresh, Passport attestation or a full Delegation Record. The partner runs in
+the same process with an in-memory replay cache.
+
+### Use a local ANS registration
+
+Enroll once outside ODIS. In a dedicated [ANS reference checkout](https://github.com/agentnameservice/ans),
+run `bash scripts/demo/start.sh --keep` with the default no-op DNS verifier.
+The registration script replaces that checkout's demo CSR files. Set `ANS` to
+its absolute path and run this Bash block from `contract-harness` with `jq`,
+`curl` and `openssl` available.
+
+```bash
+(
+  set -eo pipefail
+  umask 077
+  example="$PWD/examples/openshell-gated-agent"
+  dir="$PWD/build/ans-local/registration"
+  mkdir -p "$PWD/build/ans-local"
+  mkdir "$dir"
+  cd "$ANS"
+  source scripts/demo/common.sh
+  host="odis-jira-$(openssl rand -hex 4).example.test"
+  id=$(AGENT_HOST="$host" AGENT_VERSION=1.0.0 bash scripts/demo/register.sh --v2)
+  jq --arg id "$id" --arg name "ans://v1.0.0.$host" \
+    '.extensions["ans-v1"].bindings[0] |= (.registration_id = $id | .ans_name = $name)' \
+    "$example/agent-registration.json" > "$dir/agent-registration.json"
+  cp "$example/ans-presenter.json" data/demo/csr/identity.key "$dir/"
+  curl -fsS -H "Authorization: Bearer $RA_API_KEY" \
+    "$RA_URL/v2/ans/agents/$id/certificates/identity" |
+    jq -er '.[0].certificatePEM' > "$dir/identity.pem"
+  curl -fsS "$TL_URL/root-keys" > "$dir/root-keys.txt"
+)
+```
+
+Use `--local-tl DIR` for a different directory or `--tl-port PORT` for a different
+loopback port. Only the TL needs to stay up after enrollment. To restart it alone,
+run `bin/ans-tl --config data/demo/demo-tl.yaml` from the ANS checkout.
+
+The sample configuration pins [Method B revision 1](https://github.com/agentnameservice/ans-spec/blob/spec-v0.1/spec/ans-6-agent-authentication.md#75-binding-to-the-ans-identity)
+for a dedicated certificate with the full versioned ANS URI. Use
+`--local-tl --profile 2` for [revision 2](https://github.com/agentnameservice/ans-spec/blob/main/spec/ans-6-agent-authentication.md#75-binding-to-the-ans-identity)
+with a matching DNS SAN. Revision 2 also signs the registration ID and status
+digest. The enrollment API's `--v2` flag is independent of this choice.
+The generated example uses revision 2.
+
+### What the TL supplies
+
+At startup the [Bridge](../../src/odis_harness/bridge/ans_status.py) fetches the
+status token, SCITT receipt and signed checkpoint for the receipt's tree size.
+That checkpoint can predate the latest entry in the log. The Bridge verifies
+the signatures, inclusion proof, issuing RA, public name, UUID and certificate. If
+the receipt returns HTTP 503, wait for the next checkpoint and rerun.
+
+The Bridge keeps the receipt and requests fresh status halfway between the
+token's signed issue and expiry times. If the TL returns the same token or is
+temporarily unavailable, the Bridge retries. The original expiry still applies.
+Signing and partner verification use cached evidence without calling the TL.
+HTTP 410, invalid evidence or removal of the certificate from
+the token stops signing. This example requires ACTIVE status. Restart after
+changing the record, key or log pins. Live mode never substitutes generated
+evidence or downgrades the proof revision.
 
 ## Run the original Docker demo without ANS
 
@@ -158,7 +238,10 @@ docker compose -f examples/openshell-gated-agent/gateway/docker-compose.yml down
 |------|---------|
 | `run-ans.sh` | Local OpenShell launcher and trace capture for the ANS demo. |
 | `ans_demo.py` | ODIS presenter, policy trace and end-to-end checks. |
-| `ans_fixture.py` | Ephemeral registration, signed log evidence and partner TLS certificate. |
+| `agent-registration.json` | Sample ODIS registration with an optional ANS binding. |
+| `ans-presenter.json` and `ans_config.py` | Host settings and local registration loading. |
+| `ans_fixture.py` | Generated ANS evidence and the local partner TLS certificate. |
+| [Bridge ANS modules](../../src/odis_harness/bridge/) | Registration binding, TL verification, status refresh and Method B signing. |
 | `ans_partner.py` | Local HTTPS partner, ANS verification and ticket policy. |
 | `openshell_demo.py` | The demo — agent inside an OpenShell sandbox (egress enforced). |
 | `policy.yaml` | OpenShell network policy: the agent's only egress is the Router (`host.openshell.internal:8088`). |

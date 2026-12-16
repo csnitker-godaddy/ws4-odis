@@ -1,0 +1,13 @@
+{
+  "registry": "local",
+  "registries": {
+    "local": {
+      "ra_id": "ans-ra-local",
+      "tl_port": 18081,
+      "root_keys": "root-keys.txt"
+    }
+  },
+  "identity_certificate": "identity.pem",
+  "identity_key": "identity.key",
+  "method_b_profile": 1
+}

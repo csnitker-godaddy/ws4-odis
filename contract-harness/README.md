@@ -158,6 +158,11 @@ Current OpenShell can enforce MCP methods and tool names at L7. This example use
 OpenShell to force traffic through the Router, while the Router demonstrates the signed
 grant, OPA, and tool-argument constraints that are specific to this harness.
 
+The [ANS presenter example](examples/openshell-gated-agent/README.md#run-the-ans-signer-locally-on-macos)
+uses OpenShell with Podman on macOS. The Bridge signs an approved HTTPS request
+using the agent's public ANS registration. Run it with generated evidence or
+connect it to a local ANS transparency log.
+
 ## How the signed path works
 
 The `apf-bundle-issuer` Vault plugin:

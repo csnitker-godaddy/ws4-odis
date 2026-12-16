@@ -14,10 +14,9 @@
 # surface and leaves the fine-grained decision to the Router: signed grant, OPA decision,
 # and argument-level action limits, after OpenShell has forced the path.
 #
-# host.openshell.internal is injected into the sandbox by the OpenShell Docker driver and
-# resolves to the host (the docker-bridge gateway IP). The Router must `serve` bound to
-# 0.0.0.0 on the host so the sandbox can reach it there — binding 127.0.0.1 would be
-# unreachable from the sandbox container.
+# The Docker example exposes the Router on the bridge. The macOS Podman example
+# uses host loopback. Both reach it as host.openshell.internal from the sandbox.
+# The Bridge reads the ANS log and sends the partner request from the host.
 
 version: 1
 

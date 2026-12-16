@@ -1,4 +1,4 @@
-"""ANS-6 Method B, revision 2, for a provider adapter sending a buffered HTTPS request.
+"""ANS-6 Method B for a provider adapter sending a buffered HTTPS request.
 
 The adapter supplies the final request after authorization. Discovery and policy
 evaluation have no need for the signing key. This path does not carry OAuth tokens.
@@ -19,10 +19,13 @@ from cryptography.hazmat.primitives.serialization import Encoding
 from jwt.algorithms import ECAlgorithm
 
 if TYPE_CHECKING:
-    from uuid import UUID
-
     import httpx
     from cryptography import x509
+
+    from odis_harness.bridge.ans_registration import AnsBinding
+
+METHOD_B_V1 = 1
+METHOD_B_V2 = 2
 
 
 def _digest(data: bytes) -> str:
@@ -33,26 +36,32 @@ def _digest(data: bytes) -> str:
 class AnsEvidence:
     """One trusted snapshot from the adapter's evidence cache, verified before use."""
 
-    agent_id: UUID
+    binding: AnsBinding
     certificate: x509.Certificate
     receipt: bytes = field(repr=False)
     status: bytes = field(repr=False)
+    issued_at: int
     expires_at: int
 
     def current(self, now: int) -> bool:
         return (
-            self.certificate.not_valid_before_utc.timestamp()
+            max(self.issued_at, self.certificate.not_valid_before_utc.timestamp())
             <= now
             < min(self.expires_at, self.certificate.not_valid_after_utc.timestamp())
         )
 
 
-@dataclass(frozen=True, kw_only=True)
+@dataclass(kw_only=True)
 class AnsSigner:
     evidence: AnsEvidence
     key: ec.EllipticCurvePrivateKey = field(repr=False)
+    profile: int = METHOD_B_V2
+    _withdrawn: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
+        if type(self.profile) is not int or self.profile not in (METHOD_B_V1, METHOD_B_V2):
+            message = "Unsupported ANS Method B revision"
+            raise ValueError(message)
         if (
             not isinstance(self.key.curve, ec.SECP256R1)
             or self.key.public_key() != self.evidence.certificate.public_key()
@@ -62,10 +71,15 @@ class AnsSigner:
             message = "ANS requires a matching P-256 identity and both evidence artifacts"
             raise ValueError(message)
 
+    def withdraw(self) -> None:
+        """Stop signing immediately, even if the last token has time left."""
+        self._withdrawn = True
+
     def sign(self, request: httpx.Request) -> str:
         """Attach the proof once and return its opaque identifier for local correlation."""
         now = int(time.time())
-        if not self.evidence.current(now):
+        evidence = self.evidence
+        if self._withdrawn or not evidence.current(now):
             message = "ANS evidence is outside its validity window"
             raise ValueError(message)
         url = request.url
@@ -82,18 +96,20 @@ class AnsSigner:
             raise ValueError(message)
 
         jti = str(uuid4())
-        leaf = self.evidence.certificate.public_bytes(Encoding.DER)
+        leaf = evidence.certificate.public_bytes(Encoding.DER)
+        claims: dict[str, str | int] = {
+            "htm": request.method,
+            "htu": str(url.copy_with(raw_path=url.raw_path)),
+            "iat": now,
+            "jti": jti,
+            "ans_profile": self.profile,
+            "ans_content_digest": _digest(request.content),
+        }
+        if self.profile == METHOD_B_V2:
+            claims["ans_agent_id"] = str(evidence.binding.registration_id)
+            claims["ans_status_digest"] = _digest(evidence.status)
         proof = jwt.encode(
-            {
-                "htm": request.method,
-                "htu": str(url.copy_with(raw_path=url.raw_path)),
-                "iat": now,
-                "jti": jti,
-                "ans_profile": 2,
-                "ans_agent_id": str(self.evidence.agent_id),
-                "ans_status_digest": _digest(self.evidence.status),
-                "ans_content_digest": _digest(request.content),
-            },
+            claims,
             self.key,
             algorithm="ES256",
             headers={
@@ -103,8 +119,6 @@ class AnsSigner:
             },
         )
         request.headers["DPoP"] = proof
-        request.headers["X-SCITT-Receipt"] = base64.b64encode(self.evidence.receipt).decode("ascii")
-        request.headers["X-ANS-Status-Token"] = base64.b64encode(self.evidence.status).decode(
-            "ascii"
-        )
+        request.headers["X-SCITT-Receipt"] = base64.b64encode(evidence.receipt).decode("ascii")
+        request.headers["X-ANS-Status-Token"] = base64.b64encode(evidence.status).decode("ascii")
         return jti

@@ -2,27 +2,33 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import io
 import json
 import tempfile
 import time
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 import httpx
 import jwt
-from ans_fixture import ANS_NAME, issue_identity, partner_tls
+from ans_config import local_identity, registration
+from ans_fixture import issue_identity, partner_tls
 from ans_partner import PARTNER_URL, IssueUpdate, Partner
 from cryptography.hazmat.primitives.asymmetric import ec
 from openshell_demo import ISSUE_PREFIX, ROUTER_PORT, SUBJECT, VENDOR_PORT, _sh, build_demo_router
 from pydantic import ValidationError
 
+from odis_harness.bridge.ans import METHOD_B_V1, METHOD_B_V2
+from odis_harness.bridge.ans_log import EVIDENCE_ERRORS
 from odis_harness.cli.builders import build_audit, resolve_opa_binary
 from odis_harness.mcp_forwarder.identity import VERIFIED_AGENT_TYPE
 from odis_harness.mcp_forwarder.inbound_auth import WorkloadJwtVerifier
-from odis_harness.mcp_forwarder.policy import Decision, PolicyEvaluator
+from odis_harness.mcp_forwarder.policy import Decision, PolicyDecision, PolicyEvaluator
 from odis_harness.mcp_forwarder.reason_codes import ReasonCode
 from odis_harness.mcp_forwarder.server import build_mcp_server
 from odis_harness.mcp_forwarder.transports import build_asgi_app, serving_http
@@ -33,12 +39,15 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from odis_harness.bridge.ans import AnsSigner
+    from odis_harness.bridge.ans_log import TrustedLog
+    from odis_harness.bridge.ans_registration import AnsRegistration
     from odis_harness.bundle import Family
     from odis_harness.cli.builders import VendorClientContext
     from odis_harness.contracts import AuthzRequest
-    from odis_harness.mcp_forwarder.policy import PolicyDecision
 
 _POLICY = Path(__file__).with_name("policy.yaml")
+_WORKLOAD_ISSUER = "https://fixture.example.test/"
+_MAX_PORT = 65535
 _TOOL = ToolDescriptor(
     name="update_issue",
     description="Update issue labels",
@@ -46,13 +55,26 @@ _TOOL = ToolDescriptor(
 )
 
 
+@dataclass(frozen=True, kw_only=True)
 class DemoPolicy(PolicyEvaluator):
-    """Show the real OPA decision before the Router enforces its action limits."""
+    """Only the registered caller may use the grant evaluated by OPA."""
+
+    record: AnsRegistration
 
     def evaluate(self, family: Family, request: AuthzRequest) -> PolicyDecision:
-        actor = request.subject["agent"]
-        if actor["type"] == VERIFIED_AGENT_TYPE:
-            print(f"[ODIS Router] Verified test bearer for {actor['id']}")
+        actor = request.subject.get("agent")
+        if not self.record.current() or actor != {
+            "id": self.record.agent_id,
+            "type": VERIFIED_AGENT_TYPE,
+        }:
+            print("[ODIS Router] DENY  caller does not match an active registration")
+            return PolicyDecision(
+                decision=Decision.DENY,
+                obligations={},
+                reason_code=ReasonCode.DENY,
+                decision_id=str(uuid4()),
+            )
+        print(f"[ODIS Router] Verified test bearer for {self.record.agent_id}")
         decision = super().evaluate(family, request)
         if decision.decision == Decision.ALLOW:
             fields = ", ".join(decision.obligations.get("allowed_fields", []))
@@ -69,22 +91,38 @@ class JiraPresenter:
     """Bridge-mode vendor client. Only Router-approved tool calls reach call_tool."""
 
     context: VendorClientContext
+    record: AnsRegistration
     signer: AnsSigner
     client: httpx.AsyncClient
     calls: dict[str, tuple[str, str | None]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         ctx = self.context
+        binding = self.signer.evidence.binding
+        entitlement = self.record.provider_entitlements.get(ctx.family_name, {})
         if (
-            ctx.bundle.actor != SUBJECT
+            self.record.binding_for(binding.registry) != binding
+            or ctx.bundle.actor != self.record.agent_id
+            or ctx.bundle.bundle_id != self.record.policy_profile_ref
             or not ctx.bundle.expires_at
-            or ctx.family_name != "jira-prod"
+        ):
+            message = "Grant or ANS identity does not match the registered agent"
+            raise ValueError(message)
+        if (
+            _WORKLOAD_ISSUER not in self.record.approved_runtime_issuers
+            or "gateway" not in self.record.permitted_delegation_modes
+            or entitlement.get("endpoint_id") != ctx.family.vendor_mcp.endpoint_id
+        ):
+            message = "Registration does not permit this issuer, delegation mode or endpoint"
+            raise ValueError(message)
+        if (
+            ctx.family_name != "jira-prod"
             or ctx.family.default_mode != "strict"
             or not ctx.family.governs_tool(_TOOL.name)
             or ctx.family.vendor_mcp.egress_mode != "bridge"
             or ctx.family.vendor_mcp.url != PARTNER_URL
         ):
-            message = "Grant does not match the configured ANS presenter"
+            message = "Grant does not permit the configured Jira tool and destination"
             raise ValueError(message)
 
     async def list_tools(self) -> list[ToolDescriptor]:
@@ -93,7 +131,12 @@ class JiraPresenter:
     async def call_tool(
         self, name: str, arguments: Mapping[str, Any], *, correlation_id: str | None = None
     ) -> ToolResult:
-        if name != _TOOL.name or not correlation_id or self.context.bundle.expired():
+        if (
+            name != _TOOL.name
+            or not correlation_id
+            or self.context.bundle.expired()
+            or not self.record.current()
+        ):
             message = "No current grant for this operation"
             raise VendorUnreachable(message)
         # Construct a fresh request. No caller headers or ODIS credentials cross this boundary.
@@ -107,7 +150,10 @@ class JiraPresenter:
         try:
             handle = self.signer.sign(request)
             self.calls[handle] = (correlation_id, None)
-            print(f"[ODIS Bridge] Signed {request.method} {request.url} with ANS Method B v2")
+            print(
+                f"[ODIS Bridge] Signed {request.method} {request.url} "
+                f"with ANS Method B v{self.signer.profile}"
+            )
             print(f"              DPoP jti={handle}")
             print("              Attached X-SCITT-Receipt and X-ANS-Status-Token")
             response = await self.client.send(request, auth=None, follow_redirects=False)
@@ -127,7 +173,7 @@ def _workload() -> tuple[WorkloadJwtVerifier, str]:
     key = ec.generate_private_key(ec.SECP256R1())
     verifier = WorkloadJwtVerifier(
         public_keys=[key.public_key()],
-        bound_issuer="https://fixture.example.test/",
+        bound_issuer=_WORKLOAD_ISSUER,
         bound_audience="odis-demo-router",
     )
     token = jwt.encode(
@@ -166,10 +212,52 @@ async def _sandbox(token: str) -> int:
     return rc
 
 
-async def main() -> int:
-    signer, log_key = issue_identity()
-    print(f"[ANS fixture] {ANS_NAME}  agentId={signer.evidence.agent_id}")
-    partner = Partner(signer.evidence.agent_id, log_key)
+async def _identity(stack: AsyncExitStack) -> tuple[AnsRegistration, AnsSigner, TrustedLog]:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--local-tl",
+        metavar="DIR",
+        nargs="?",
+        type=Path,
+        const=Path("build/ans-local/registration"),
+        help="use an existing local registration (default DIR: build/ans-local/registration)",
+    )
+    parser.add_argument("--tl-port", type=int, help="override the configured loopback TL port")
+    parser.add_argument(
+        "--profile",
+        choices=(METHOD_B_V1, METHOD_B_V2),
+        type=int,
+        help="override the configured Method B revision for this run",
+    )
+    args = parser.parse_args()
+    if args.local_tl is None:
+        if args.tl_port is not None or args.profile is not None:
+            parser.error("--tl-port and --profile require --local-tl")
+        print("[ANS fixture] Sample registration, generated key, status token and one-entry log")
+        record = registration()
+        signer, log = issue_identity(record.binding_for("local"))
+        return record, signer, log
+
+    if args.tl_port is not None and not 1 <= args.tl_port <= _MAX_PORT:
+        parser.error("--tl-port must be between 1 and 65535")
+    try:
+        return await stack.enter_async_context(
+            local_identity(args.local_tl, tl_port=args.tl_port, profile=args.profile)
+        )
+    except httpx.HTTPStatusError as exc:
+        parser.exit(2, f"TL returned HTTP {exc.response.status_code} for {exc.request.url.path}\n")
+    except httpx.HTTPError as exc:
+        parser.exit(2, f"Could not read the local TL: {exc}\n")
+    except (*EVIDENCE_ERRORS, OSError) as exc:
+        reason = str(exc) or type(exc).__name__
+        parser.exit(2, f"Invalid ANS registration or log evidence: {reason}\n")
+
+
+async def _run(record: AnsRegistration, signer: AnsSigner, log: TrustedLog) -> int:
+    binding = signer.evidence.binding
+    print(f"[ODIS registration] {record.agent_id} → {binding.ans_name}")
+    print(f"[ANS] RA={log.ra_id}  TL={log.origin}  agentId={binding.registration_id}")
+    partner = Partner(binding, log, profile=signer.profile)
     audit = io.StringIO()
     with tempfile.TemporaryDirectory() as tmp, DevVault() as vault:
         pem = Path(tmp) / "partner.pem"
@@ -183,13 +271,14 @@ async def main() -> int:
                 PARTNER_URL,
                 resolve_opa_binary(None),
                 build_audit(audit),
-                lambda ctx: JiraPresenter(ctx, signer, client),
+                lambda ctx: JiraPresenter(ctx, record, signer, client),
             )
-            router.policy_evaluator = DemoPolicy(opa_binary=router.policy_evaluator.opa_binary)
+            router.policy_evaluator = DemoPolicy(
+                opa_binary=router.policy_evaluator.opa_binary, record=record
+            )
             print(f"[ODIS Router] Verified Vault-signed grant {router.bundle.bundle_id}")
             print(f"              Only labels may change, on issues starting with {ISSUE_PREFIX}")
-            print(f"[ODIS Bridge] Configured {router.bundle.actor} → {ANS_NAME}")
-            print("              The presenter holds the ANS signing key outside the sandbox")
+            print("[ODIS Bridge] The presenter holds the ANS signing key outside the sandbox")
             print("[OpenShell] Sandbox policy permits MCP to the Router only")
             verifier, token = _workload()
             app = build_asgi_app(
@@ -212,7 +301,7 @@ async def main() -> int:
         or len(refused) != 1
         or refused[0]["reason_code"] != "deny"
         or any(
-            event["extra"]["actor"]["agent"] != {"id": SUBJECT, "type": VERIFIED_AGENT_TYPE}
+            event["extra"]["actor"]["agent"] != {"id": record.agent_id, "type": VERIFIED_AGENT_TYPE}
             for event in (forwarded[0], refused[0])
         )
         or len(presenter.calls) != 1
@@ -235,6 +324,12 @@ async def main() -> int:
     print(f"[local audit] Router {refused[0]['correlation_id']} → denied before signing")
     print("PASS — 2 tool calls, 1 signature, 1 verified HTTPS request, 1 Router denial")
     return 0
+
+
+async def main() -> int:
+    async with AsyncExitStack() as stack:
+        record, signer, log = await _identity(stack)
+        return await _run(record, signer, log)
 
 
 if __name__ == "__main__":

@@ -682,6 +682,7 @@ version = "0.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
+    { name = "cbor2" },
     { name = "cryptography" },
     { name = "httpx" },
     { name = "jsonschema" },
@@ -697,7 +698,6 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "cbor2" },
     { name = "hypothesis" },
     { name = "mypy" },
     { name = "pytest" },
@@ -712,6 +712,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "anyio", specifier = ">=4.13.0" },
+    { name = "cbor2", specifier = ">=6.3,<7" },
     { name = "cryptography", specifier = ">=48.0.0" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "jsonschema", specifier = ">=4.23" },
@@ -727,7 +728,6 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "cbor2", specifier = ">=5.7,<7" },
     { name = "hypothesis", specifier = ">=6.115" },
     { name = "mypy", specifier = ">=1.19.0" },
     { name = "pytest", specifier = ">=9.0.0" },
