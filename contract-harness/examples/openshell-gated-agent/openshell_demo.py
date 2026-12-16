@@ -39,8 +39,12 @@ from mcp.server.lowlevel import Server
 from mcp.types import TextContent, Tool
 
 if TYPE_CHECKING:
-
     from starlette.applications import Starlette
+
+    from odis_harness.audit import AuditSink
+    from odis_harness.cli.builders import VendorClientFactory
+    from odis_harness.mcp_forwarder.router import Router
+    from odis_harness.vault.dev import DevVaultContext
 
 from odis_harness.bundle.vault_client import VaultBundleClient
 from odis_harness.cli.builders import (
@@ -73,15 +77,16 @@ _HERE = Path(__file__).resolve().parent
 # The fixture identity dev-Vault provisioning mints + binds the mapping to.
 _ISSUER = "https://fixture.issuer.odis.local/"
 _AUDIENCE = "apf-bundle-issuer"
-_SUBJECT = "spiffe://example.org/agent/jira"
+SUBJECT = "spiffe://example.org/agent/jira"
 
 # A structured policy spec (the DSL the mapping now stores); the Vault plugin
 # compiles it to the Rego the Router runs via OPA at issuance (APF Policy Projection).
+ISSUE_PREFIX = "APF-"
 _POLICY_SPEC = {
     "rules": [
         {
             "verb": "update_issue",
-            "where": [{"field": "issue_key", "op": "startsWith", "value": "APF-"}],
+            "where": [{"field": "issue_key", "op": "startsWith", "value": ISSUE_PREFIX}],
             "allow_fields": ["labels"],
         },
     ],
@@ -131,7 +136,7 @@ def _point_mapping_at_local_vendor(addr: str, vendor_url: str) -> None:
         json={
             "bound_issuer": _ISSUER,
             "bound_audiences": _AUDIENCE,
-            "bound_subject": _SUBJECT,
+            "bound_subject": SUBJECT,
             "bundle": json.dumps(bundle),
         },
         timeout=5.0,
@@ -139,19 +144,57 @@ def _point_mapping_at_local_vendor(addr: str, vendor_url: str) -> None:
     resp.raise_for_status()
 
 
-async def _sh(*args: str, timeout: float = 180.0) -> tuple[int, str]:  # noqa: ASYNC109 — one subprocess helper with per-call ceilings beats asyncio.timeout at 8 call sites
-    """Run a command, capturing combined output."""
+async def build_demo_router(
+    ctx: DevVaultContext,
+    vendor_url: str,
+    opa: str,
+    audit: AuditSink,
+    vendor_client_factory: VendorClientFactory,
+) -> Router:
+    """Issue the same labels-only grant for either demo's vendor adapter."""
+    _point_mapping_at_local_vendor(ctx.addr, vendor_url)
+    source = SignedBundleSource(
+        client=VaultBundleClient(
+            vault_addr=ctx.addr,
+            jwt_login_mount=ctx.jwt_login_mount,
+            jwt_login_role=ctx.jwt_login_role,
+            issue_path=ctx.issue_path,
+        ),
+        workload_jwt=ctx.workload_jwt,
+        bundle_pubkey_b64=ctx.transit_public_key_b64,
+    )
+    return await build_router_signed(
+        source=source,
+        opa_binary=opa,
+        audit=audit,
+        wiring=RouterWiring(
+            context_factory=stub_context_factory(),
+            vendor_client_factory=vendor_client_factory,
+        ),
+    )
+
+
+async def _sh(
+    *args: str,
+    timeout: float = 180.0,  # noqa: ASYNC109
+    stdin: bytes | None = None,
+    capture_output: bool = True,
+) -> tuple[int, str]:
+    """Run a command, optionally streaming combined output to the demo terminal."""
     proc = await asyncio.create_subprocess_exec(
-        *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+        *args,
+        stdin=asyncio.subprocess.PIPE if stdin is not None else None,
+        stdout=asyncio.subprocess.PIPE if capture_output else None,
+        stderr=asyncio.subprocess.STDOUT,
     )
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+        out, _ = await asyncio.wait_for(proc.communicate(stdin), timeout)
     except TimeoutError:
         # Reap the child rather than orphaning it behind the cancelled communicate().
         proc.kill()
         await proc.wait()
         raise
-    return proc.returncode or 0, out.decode("utf-8", "replace")
+    return proc.returncode or 0, out.decode("utf-8", "replace") if out else ""
 
 
 async def _run_agent_in_sandbox() -> int:
@@ -275,26 +318,7 @@ async def main() -> int:
             # The Router reaches the vendor host-locally; the sandbox cannot (policy blocks it).
             vendor_url = mcp_url("127.0.0.1", VENDOR_PORT)
             with DevVault() as ctx:
-                _point_mapping_at_local_vendor(ctx.addr, vendor_url)
-                source = SignedBundleSource(
-                    client=VaultBundleClient(
-                        vault_addr=ctx.addr,
-                        jwt_login_mount=ctx.jwt_login_mount,
-                        jwt_login_role=ctx.jwt_login_role,
-                        issue_path=ctx.issue_path,
-                    ),
-                    workload_jwt=ctx.workload_jwt,
-                    bundle_pubkey_b64=ctx.transit_public_key_b64,
-                )
-                router = await build_router_signed(
-                    source=source,
-                    opa_binary=opa,
-                    audit=audit,
-                    wiring=RouterWiring(
-                        context_factory=stub_context_factory(),
-                        vendor_client_factory=http_vendor_factory,
-                    ),
-                )
+                router = await build_demo_router(ctx, vendor_url, opa, audit, http_vendor_factory)
                 bundle_id = router.bundle.bundle_id
                 print(f"[vault] minted + transit-signed + offline-verified bundle {bundle_id!r}")
                 # No inbound auth. The sandbox bounds the *agent* — it cannot reach the

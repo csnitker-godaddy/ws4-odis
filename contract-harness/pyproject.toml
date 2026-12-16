@@ -45,6 +45,7 @@ dev = [
     "ruff>=0.15.0",
     "types-pyyaml>=6.0",
     "types-jsonschema>=4.23",
+    "cbor2>=5.7,<7",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -54,6 +55,7 @@ packages = ["src/odis_harness"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["examples/openshell-gated-agent"]
 asyncio_mode = "auto"
 addopts = "--strict-markers --strict-config -ra --disable-socket"
 markers = [

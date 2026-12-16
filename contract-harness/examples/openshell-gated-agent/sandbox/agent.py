@@ -52,8 +52,9 @@ def _direct_vendor_blocked() -> bool:
     try:
         with socket.create_connection((VENDOR_HOST, VENDOR_PORT), timeout=5):
             return False  # connected => egress NOT enforced => demo invariant violated
-    except OSError:
-        return True  # refused / blocked by the egress proxy => correct
+    except OSError as exc:
+        print(f"[agent] Direct connection to {VENDOR_HOST}:{VENDOR_PORT} failed ({exc})")
+        return True
 
 
 def _text(result: object) -> str:
@@ -65,50 +66,34 @@ async def main() -> int:
     from mcp import ClientSession  # noqa: PLC0415 — only available inside the baked image
     from mcp.client.streamable_http import streamablehttp_client  # noqa: PLC0415
 
-    print(f"[agent] direct vendor connect {VENDOR_HOST}:{VENDOR_PORT} ...", end=" ", flush=True)
-    blocked = await asyncio.to_thread(_direct_vendor_blocked)
-    print("BLOCKED (egress proxy) ✓" if blocked else "REACHABLE ✗ — egress NOT enforced!")
-    if not blocked:
-        # Fail closed: the substrate is not enforcing egress, so demonstrating the
-        # gate would be theater. Stop before performing any gated call.
-        print("[agent] RESULT: FAIL — refusing to continue without enforced egress")
+    if not await asyncio.to_thread(_direct_vendor_blocked):
+        print("[agent] FAIL — the partner is directly reachable from the sandbox")
         return 1
 
-    print(f"[agent] connecting to Router at {ROUTER_URL}")
+    headers = {}
+    if "--token-stdin" in sys.argv:
+        headers["Authorization"] = f"Bearer {sys.stdin.readline().strip()}"
     async with (
-        streamablehttp_client(ROUTER_URL) as (read, write, _),
+        streamablehttp_client(ROUTER_URL, headers=headers) as (read, write, _),
         ClientSession(read, write) as session,
     ):
-            await session.initialize()
-            catalog = await session.list_tools()
-            print(f"[agent] gated tool catalog: {[t.name for t in catalog.tools]}")
+        await session.initialize()
+        catalog = await session.list_tools()
+        print(f"[agent] Connected to the ODIS Router over MCP at {ROUTER_URL}")
+        print(f"[agent] Available tools: {', '.join(t.name for t in catalog.tools)}")
 
-            print("[agent] ALLOW  jira-prod.update_issue {issue_key: APF-123, labels}")
-            allow = await session.call_tool(
-                "jira-prod.update_issue",
-                {"issue_key": "APF-123", "fields": {"labels": ["odis-demo"]}},
+        async def update(issue: str, label: str) -> bool:
+            tool = "jira-prod.update_issue"
+            print(f"\n[agent → Router] {tool}  issue={issue}  labels=[{label}]")
+            result = await session.call_tool(
+                tool, {"issue_key": issue, "fields": {"labels": [label]}}
             )
-            print(f"          isError={allow.isError}  {_text(allow)}")
+            print(f"[Router → agent] {_text(result)}")
+            return not result.isError
 
-            print("[agent] DENY   jira-prod.update_issue {issue_key: OTHER-1}")
-            deny = await session.call_tool(
-                "jira-prod.update_issue",
-                {"issue_key": "OTHER-1", "fields": {"labels": ["x"]}},
-            )
-            print(f"          isError={deny.isError}  {_text(deny)}")
-
-    ok = blocked and not allow.isError and deny.isError
-    print(f"\n[agent] RESULT: {'PASS — gate enforced + mandatory' if ok else 'FAIL'}")
-    print(
-        "  - direct vendor egress blocked by the sandbox" if blocked else "  - egress NOT blocked!"
-    )
-    print(
-        "  - APF-123 allowed + forwarded through the Router"
-        if not allow.isError
-        else "  - allow path failed"
-    )
-    print("  - OTHER-1 refused at the Router gate" if deny.isError else "  - deny path leaked")
-    return 0 if ok else 1
+        first = await update("APF-123", "odis-demo")
+        second = await update("OTHER-1", "x")
+    return 0 if first and not second else 1
 
 
 if __name__ == "__main__":

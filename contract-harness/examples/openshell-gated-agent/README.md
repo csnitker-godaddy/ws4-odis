@@ -28,7 +28,43 @@ allowed call (`update_issue(APF-123)`, labels-only) and a denied one (`update_is
 > Want the gate's *logic* with **zero infra** (no Docker/OpenShell)? Run `mise run demo`
 > — the same gate against an in-process stub. This example is the *enforced* version.
 
-## Running it
+## Run the ANS signer locally on macOS
+
+From `contract-harness`, with the default Podman machine running, use
+
+```bash
+bash examples/openshell-gated-agent/run-ans.sh
+```
+
+The terminal shows both calls as they happen. Each run replaces
+`build/ans-local/last-run.txt` with the same trace. It includes the public registration
+ID, proof ID and local audit IDs. It omits the bearer, raw proofs and private keys.
+
+The launcher uses `uv`, Go for the Vault plugin build, Vault, OPA and matching OpenShell
+CLI, gateway and Podman driver binaries. It looks in `build/ans-local/bin` first.
+Tested with OpenShell 0.1.12, Podman 5.7.1 and Python 3.12. Leave loopback ports 17670,
+8088 and 8099 free. The launcher creates a temporary mTLS gateway and removes it on exit.
+The sandbox image is cached locally.
+
+1. The agent runs inside OpenShell. It checks that a direct connection to the partner
+   fails, then connects to the ODIS Router over MCP with a short-lived test bearer.
+2. The Router verifies the bearer and uses OPA to apply a Vault-signed grant. It
+   allows a label update on `APF-123`. The [Bridge presenter](ans_demo.py) uses
+   [AnsSigner](../../src/odis_harness/bridge/ans.py) to sign the final HTTPS request
+   with the registration's key. The key stays outside the sandbox.
+3. The [local partner](ans_partner.py) receives the certificate in the DPoP proof,
+   the SCITT receipt and the status token over HTTPS. It checks them against the
+   trusted log public key and expected registration, verifies the Method B revision 2
+   proof, applies its own policy and updates the simulated ticket in memory.
+4. The Router denies `OTHER-1` before signing. The demo compares the Router audit
+   records with the signed proof ID (`jti`) and the partner's request ID. A passing run
+   has exactly one signature and one partner request.
+
+The demo creates a registration and one-entry transparency log locally. The workload
+to ANS mapping is configured in the demo. Passport attestation, Agent Registration
+Record lookup and enrollment through a Registration Authority are outside this run.
+
+## Run the original Docker demo without ANS
 
 **Prerequisites** — first complete the root README's quick demo so the mise-managed
 toolchain and project are installed. No OpenShell source checkout is required.
@@ -64,13 +100,13 @@ Abbreviated output (build/provisioning lines omitted):
 [vault] minted + transit-signed + offline-verified bundle 'odis-openshell-demo'
 [router] serving on 0.0.0.0:8088 (reachable from the sandbox)
 [openshell] running the agent INSIDE the sandbox...
-[agent] direct vendor connect host.openshell.internal:8099 ... BLOCKED (egress proxy) ✓
-[agent] gated tool catalog: ['jira-prod.update_issue']
-[agent] ALLOW  jira-prod.update_issue {issue_key: APF-123, labels}
-          isError=False  vendor updated APF-123
-[agent] DENY   jira-prod.update_issue {issue_key: OTHER-1}
-          isError=True   refused: deny
-[agent] RESULT: PASS — gate enforced + mandatory
+[agent] Direct connection to host.openshell.internal:8099 failed (...)
+[agent] Connected to the ODIS Router over MCP at http://host.openshell.internal:8088/mcp/
+[agent] Available tools: jira-prod.update_issue
+[agent → Router] jira-prod.update_issue  issue=APF-123  labels=[odis-demo]
+[Router → agent] vendor updated APF-123
+[agent → Router] jira-prod.update_issue  issue=OTHER-1  labels=[x]
+[Router → agent] refused: deny
 DEMO PASS
 ```
 
@@ -83,10 +119,10 @@ because the running sandbox is egress-locked and cannot reach PyPI. The agent it
 The policy gate is only **enforcing** because the substrate stops the agent reaching the
 vendor directly. OpenShell's sandbox is **default-deny outbound** with an L7 proxy that
 intercepts every CONNECT; `policy.yaml` authorizes the agent's **one** egress — the Router
-— so a direct call to the vendor is refused (you see the `BLOCKED` line above). Take the
+— so a direct call to the vendor is refused (see the failed connection above). Take the
 substrate away and the gate becomes advisory: an agent could just skip the Router.
 
-The sandbox bounds the **agent**; it does not bound anyone else. This example binds both the
+The sandbox bounds the **agent**. The original Docker example binds both the
 Router and the vendor stub to `0.0.0.0` and serves the MCP surface with no inbound verifier
 (`requires_authenticated_caller=False`), so for as long as a run lasts the Router answers any
 host that can route to this machine, unauthenticated.
@@ -120,6 +156,10 @@ docker compose -f examples/openshell-gated-agent/gateway/docker-compose.yml down
 
 | Path | Purpose |
 |------|---------|
+| `run-ans.sh` | Local OpenShell launcher and trace capture for the ANS demo. |
+| `ans_demo.py` | ODIS presenter, policy trace and end-to-end checks. |
+| `ans_fixture.py` | Ephemeral registration, signed log evidence and partner TLS certificate. |
+| `ans_partner.py` | Local HTTPS partner, ANS verification and ticket policy. |
 | `openshell_demo.py` | The demo — agent inside an OpenShell sandbox (egress enforced). |
 | `policy.yaml` | OpenShell network policy: the agent's only egress is the Router (`host.openshell.internal:8088`). |
 | `sandbox/Dockerfile` | Sandbox image = base + the MCP client (baked at build time). |
