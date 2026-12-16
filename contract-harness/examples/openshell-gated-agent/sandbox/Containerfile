@@ -3,6 +3,6 @@ FROM docker.io/library/python:3.12-slim
 RUN groupadd sandbox && useradd --create-home --gid sandbox --home-dir /sandbox sandbox \
     && python -m venv --copies /sandbox/.venv \
     && /sandbox/.venv/bin/pip install --no-cache-dir "mcp==1.27.1"
-COPY agent.py /app/agent.py
+COPY --chmod=0644 agent.py /app/agent.py
 USER sandbox
 WORKDIR /sandbox
