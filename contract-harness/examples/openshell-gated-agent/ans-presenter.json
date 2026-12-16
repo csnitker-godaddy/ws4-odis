@@ -2,9 +2,8 @@
   "registry": "local",
   "registries": {
     "local": {
-      "ra_id": "ans-ra-local",
-      "tl_port": 18081,
-      "root_keys": "root-keys.txt"
+      "origin": "ans-demo",
+      "url": "http://127.0.0.1:18081"
     }
   },
   "identity_certificate": "identity.pem",

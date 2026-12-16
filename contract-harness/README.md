@@ -159,9 +159,10 @@ OpenShell to force traffic through the Router, while the Router demonstrates the
 grant, OPA, and tool-argument constraints that are specific to this harness.
 
 The [ANS presenter example](examples/openshell-gated-agent/README.md#run-the-ans-signer-locally-on-macos)
-uses OpenShell with Podman on macOS. The Bridge signs an approved HTTPS request
-using the agent's public ANS registration. Run it with generated evidence or
-connect it to a local ANS transparency log.
+uses OpenShell with Podman on macOS. The Bridge authenticates each partner
+against its configured ANS log, then signs the approved HTTPS update with the
+local agent's identity. Try two partners with separate logs using generated
+evidence or existing registrations.
 
 ## How the signed path works
 

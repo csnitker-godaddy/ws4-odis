@@ -26,6 +26,28 @@ if TYPE_CHECKING:
 
 METHOD_B_V1 = 1
 METHOD_B_V2 = 2
+_MAX_HEADER = 8192
+
+
+def evidence_headers(receipt: bytes, token: bytes) -> dict[str, str]:
+    return {
+        "X-SCITT-Receipt": base64.b64encode(receipt).decode("ascii"),
+        "X-ANS-Status-Token": base64.b64encode(token).decode("ascii"),
+    }
+
+
+def single_header(headers: httpx.Headers, name: str) -> str:
+    values = headers.get_list(name)
+    if len(values) != 1 or len(values[0]) > _MAX_HEADER:
+        message = f"Missing, duplicate or oversized {name} header"
+        raise ValueError(message)
+    return values[0]
+
+
+def read_evidence(headers: httpx.Headers) -> tuple[bytes, bytes]:
+    receipt = single_header(headers, "X-SCITT-Receipt")
+    token = single_header(headers, "X-ANS-Status-Token")
+    return base64.b64decode(receipt, validate=True), base64.b64decode(token, validate=True)
 
 
 def _digest(data: bytes) -> str:
@@ -119,6 +141,5 @@ class AnsSigner:
             },
         )
         request.headers["DPoP"] = proof
-        request.headers["X-SCITT-Receipt"] = base64.b64encode(evidence.receipt).decode("ascii")
-        request.headers["X-ANS-Status-Token"] = base64.b64encode(evidence.status).decode("ascii")
+        request.headers.update(evidence_headers(evidence.receipt, evidence.status))
         return jti

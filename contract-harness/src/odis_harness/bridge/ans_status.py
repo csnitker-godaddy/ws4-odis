@@ -13,7 +13,7 @@ import httpx
 import structlog
 
 from odis_harness.bridge.ans import AnsSigner
-from odis_harness.bridge.ans_log import EVIDENCE_ERRORS, TrustedLog, receipt_tree_size
+from odis_harness.bridge.ans_log import EVIDENCE_ERRORS
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -21,39 +21,33 @@ if TYPE_CHECKING:
     from cryptography import x509
     from cryptography.hazmat.primitives.asymmetric import ec
 
+    from odis_harness.bridge.ans_log import Checkpoint, TrustedLog
     from odis_harness.bridge.ans_registration import AnsBinding
 
 _LOG = structlog.get_logger(__name__)
 
 
 @dataclass(frozen=True, kw_only=True)
-class AnsLogClient:
-    """One configured ANS identity and its independently pinned log."""
+class AnsIdentity:
+    """One caller binding in a configured registry."""
 
-    client: httpx.AsyncClient
+    log: TrustedLog
     binding: AnsBinding
-    ra_id: str
-    pinned_keys: str
     profile: int
-
-    async def _get(self, path: str) -> bytes:
-        response = await self.client.get(path, follow_redirects=False)
-        return response.raise_for_status().content
 
     @asynccontextmanager
     async def presenting(
         self, key: ec.EllipticCurvePrivateKey, certificate: x509.Certificate
-    ) -> AsyncIterator[tuple[AnsSigner, TrustedLog]]:
+    ) -> AsyncIterator[tuple[AnsSigner, Checkpoint]]:
+        if self.log.registry != self.binding.registry:
+            message = "Caller binding belongs to a different registry"
+            raise ValueError(message)
         path = f"/v1/agents/{self.binding.registration_id}"
         status_path = f"{path}/status-token"
-        token = await self._get(status_path)
-        receipt = await self._get(f"{path}/receipt")
-        size = receipt_tree_size(receipt)
-        history = await self._get(
-            f"/v1/log/checkpoint/history?fromSize={size}&toSize={size}&limit=1"
-        )
-        log = TrustedLog.from_history(self.pinned_keys, history, ra_id=self.ra_id)
-        evidence = log.verify_snapshot(
+        token = await self.log.get(status_path)
+        receipt = await self.log.get(f"{path}/receipt")
+        checkpoint = await self.log.checkpoint(receipt)
+        evidence = await checkpoint.verify_snapshot(
             binding=self.binding,
             certificate=certificate,
             receipt=receipt,
@@ -62,14 +56,14 @@ class AnsLogClient:
         )
         signer = AnsSigner(key=key, evidence=evidence, profile=self.profile)
         async with asyncio.TaskGroup() as tasks:
-            refresh = tasks.create_task(self._maintain(signer, log, status_path))
+            refresh = tasks.create_task(self._maintain(signer, checkpoint, status_path))
             try:
-                yield signer, log
+                yield signer, checkpoint
             finally:
                 signer.withdraw()
                 refresh.cancel()
 
-    async def _maintain(self, signer: AnsSigner, log: TrustedLog, path: str) -> None:
+    async def _maintain(self, signer: AnsSigner, checkpoint: Checkpoint, path: str) -> None:
         """Rotate status only. The receipt proves inclusion for this registration."""
         delay = 0.0
         while True:
@@ -77,8 +71,8 @@ class AnsLogClient:
             midpoint = (current.issued_at + current.expires_at) / 2
             await asyncio.sleep(max(delay, midpoint - time.time()))
             try:
-                token = await self._get(path)
-                updated = log.verify_snapshot(
+                token = await self.log.get(path)
+                updated = await checkpoint.verify_snapshot(
                     binding=self.binding,
                     certificate=current.certificate,
                     receipt=current.receipt,

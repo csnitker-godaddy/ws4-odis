@@ -8,42 +8,32 @@ import time
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+import httpx
 import jwt
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric import ec
 from jwt.algorithms import ECAlgorithm
-from openshell_demo import VENDOR_PORT
 from pydantic import BaseModel, ValidationError
 from starlette.applications import Starlette
-from starlette.responses import PlainTextResponse
+from starlette.responses import PlainTextResponse, Response
 from starlette.routing import Route
 
-from odis_harness.bridge.ans import METHOD_B_V1, METHOD_B_V2
+from odis_harness.bridge.ans import METHOD_B_V1, METHOD_B_V2, read_evidence, single_header
 from odis_harness.bridge.ans_log import EVIDENCE_ERRORS
 
 if TYPE_CHECKING:
     from starlette.requests import Request
 
-    from odis_harness.bridge.ans_log import TrustedLog
+    from odis_harness.bridge.ans_log import Checkpoint
     from odis_harness.bridge.ans_registration import AnsBinding
 
 PATH = "/update_issue"
-PARTNER_URL = f"https://127.0.0.1:{VENDOR_PORT}{PATH}"
-_MAX_HEADER = 8192
 _MAX_JTI = 128
 _FRESHNESS = 120
 
 
 def _digest(value: bytes) -> str:
     return base64.urlsafe_b64encode(hashlib.sha256(value).digest()).decode("ascii").rstrip("=")
-
-
-def _header(request: Request, name: str) -> str:
-    values = request.headers.getlist(name)
-    if len(values) != 1 or len(values[0]) > _MAX_HEADER:
-        message = f"Missing, duplicate or oversized {name} header"
-        raise ValueError(message)
-    return values[0]
 
 
 def _identity_leaf(proof: str) -> tuple[x509.Certificate, ec.EllipticCurvePublicKey]:
@@ -81,23 +71,40 @@ class IssueUpdate(BaseModel, extra="forbid"):
 
 
 class Partner:
-    """Only the expected registration and public log trust data are provisioned here."""
+    """The partner serves its own evidence and verifies the caller independently."""
 
-    def __init__(self, binding: AnsBinding, log: TrustedLog, *, profile: int = METHOD_B_V2) -> None:
+    def __init__(
+        self,
+        binding: AnsBinding,
+        checkpoint: Checkpoint,
+        *,
+        url: str,
+        headers: dict[str, str],
+        profile: int = METHOD_B_V2,
+    ) -> None:
+        self.url = url
+        self.headers = headers
         self.binding = binding
-        self.log = log
+        self.checkpoint = checkpoint
         self.profile = profile
         self.seen: set[str] = set()
         self.accepted: dict[str, str] = {}
         self.requests = 0
         self.labels: list[str] = []
-        self.app = Starlette(routes=[Route(PATH, self.update, methods=["POST"])])
+        self.app = Starlette(routes=[Route(PATH, self.respond, methods=["HEAD", "POST"])])
+
+    async def respond(self, request: Request) -> Response:
+        if request.method == "HEAD":
+            return Response(headers=self.headers)
+        response = await self.update(request)
+        response.headers.update(self.headers)
+        return response
 
     async def update(self, request: Request) -> PlainTextResponse:
         self.requests += 1
         body = await request.body()
         try:
-            jti, ans_name = self._verify(request, body)
+            jti, ans_name = await self._verify(request, body)
         except (*EVIDENCE_ERRORS, jwt.PyJWTError):
             print("[partner] Rejected the ANS proof or evidence")
             return PlainTextResponse("Invalid ANS proof", status_code=401)
@@ -119,15 +126,17 @@ class Partner:
         self.accepted[jti] = request_id
         return PlainTextResponse("partner updated APF-123", headers={"X-Request-ID": request_id})
 
-    def _verify(self, request: Request, body: bytes) -> tuple[str, str]:
+    async def _verify(self, request: Request, body: bytes) -> tuple[str, str]:
         if (
             "authorization" in request.headers
-            or str(request.url) != PARTNER_URL
+            or str(request.url) != self.url
             or request.scope["raw_path"] != PATH.encode()
         ):
             message = "Unexpected target or credential"
             raise ValueError(message)
-        proof = _header(request, "DPoP")
+        headers = httpx.Headers(request.headers.raw)
+        proof = single_header(headers, "DPoP")
+        receipt, token = read_evidence(headers)
         leaf, public = _identity_leaf(proof)
         claims = jwt.decode(
             proof,
@@ -139,18 +148,18 @@ class Partner:
         if type(profile) is not int or profile != self.profile:
             message = "Unexpected ANS Method B revision"
             raise ValueError(message)
-        evidence = self.log.verify_snapshot(
+        evidence = await self.checkpoint.verify_snapshot(
             binding=self.binding,
             profile=self.profile,
-            receipt=base64.b64decode(_header(request, "X-SCITT-Receipt"), validate=True),
-            token=base64.b64decode(_header(request, "X-ANS-Status-Token"), validate=True),
+            receipt=receipt,
+            token=token,
             certificate=leaf,
         )
         now = int(time.time())
         jti = claims["jti"]
         if (
             claims.get("htm") != request.method
-            or claims.get("htu") != PARTNER_URL
+            or claims.get("htu") != self.url
             or (
                 self.profile == METHOD_B_V2
                 and (

@@ -1,4 +1,4 @@
-"""Local TL mode uses an existing identity and separately pinned public log keys."""
+"""Local TL mode uses an existing identity and the configured log's public keys."""
 
 import asyncio
 import base64
@@ -6,7 +6,6 @@ import hashlib
 import json
 import sys
 import time
-from contextlib import AsyncExitStack
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -14,10 +13,10 @@ import cbor2
 import httpx
 import jwt
 import pytest
-from ans_config import local_identity
-from ans_demo import _identity
+from ans_config import PartnerConfig, local_identity
+from ans_demo import main
 from ans_fixture import _certificate, _sign1
-from ans_partner import PARTNER_URL, Partner
+from ans_partner import Partner
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -32,6 +31,7 @@ from odis_harness.bridge import ans
 from odis_harness.bridge.ans_log import STATUS_TYPE, inclusion_root
 from odis_harness.paths import repo_root
 
+PARTNER_URL = PartnerConfig.load().partners["east"].url
 _DEMO = repo_root() / "examples" / "openshell-gated-agent"
 pytestmark = pytest.mark.enable_socket  # asyncio uses a local socket pair.
 _HOST = "registered.example.test"
@@ -92,6 +92,7 @@ def _registration(directory, san, *, status="ACTIVE", age=0):
         6: [{1: cert.fingerprint(hashes.SHA256()), 2: "X509-OV-CLIENT"}],
     }
     responses = {
+        "/root-keys": (directory / "root-keys.txt").read_bytes(),
         _HISTORY: json.dumps({"checkpoints": [checkpoint]}).encode(),
         _STATUS: _sign1(log, cbor2.dumps(token), {3: STATUS_TYPE}),
         _RECEIPT: _sign1(
@@ -133,11 +134,12 @@ async def test_selected_registry_drives_binding_and_host_settings(tmp_path, monk
     config_file = tmp_path / "ans-presenter.json"
     config = json.loads(config_file.read_text())
     config["method_b_profile"] = 2
-    config["registries"]["local"].update(tl_port=18091, root_keys="pinned.txt")
+    config["registries"]["local"].update(url="http://127.0.0.1:18091", root_keys="pinned.txt")
     (tmp_path / "root-keys.txt").rename(tmp_path / "pinned.txt")
     config_file.write_text(json.dumps(config))
-    _serve(monkeypatch, responses, port=18091)
+    paths = _serve(monkeypatch, responses, port=18091)
     async with local_identity(tmp_path) as (resolved, signer, _):
+        assert "/root-keys" not in paths
         assert signer.profile == 2
         assert signer.evidence.binding == resolved.binding_for("local")
 
@@ -160,10 +162,12 @@ async def test_registered_identity_round_trip(tmp_path, profile, capsys, monkeyp
         assert ("ans_agent_id" in claims) == (profile == 2)
         for path, header in [(_STATUS, "X-ANS-Status-Token"), (_RECEIPT, "X-SCITT-Receipt")]:
             assert base64.b64decode(request.headers[header]) == responses[path]
-        partner = Partner(signer.evidence.binding, log, profile=profile)
+        partner = Partner(
+            signer.evidence.binding, log, url=PARTNER_URL, headers={}, profile=profile
+        )
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=partner.app)) as client:
             assert (await client.send(request)).status_code == 200
-    assert paths == [_STATUS, _RECEIPT, _HISTORY]
+    assert paths == ["/root-keys", _STATUS, _RECEIPT, _HISTORY]
     with pytest.raises(ValueError, match="validity"):
         signer.sign(httpx.Request("POST", PARTNER_URL))
     assert _NAME in capsys.readouterr().out
@@ -179,7 +183,7 @@ async def test_registered_identity_round_trip(tmp_path, profile, capsys, monkeyp
         ("status", "ACTIVE status"),
         ("id", "registration"),
         ("name", "registration"),
-        ("issuer", "registration"),
+        ("origin", "origin"),
     ],
 )
 async def test_untrusted_local_evidence_stops_before_signing(
@@ -199,7 +203,7 @@ async def test_untrusted_local_evidence_stops_before_signing(
     elif problem == "pin":
         keys = tmp_path / "root-keys.txt"
         name, _, encoded = keys.read_text().split("+", 2)
-        keys.write_text(f"{name}+invalid+{encoded}")
+        responses["/root-keys"] = f"{name}+invalid+{encoded}".encode()
     elif problem == "certificate":
         _, other = _certificate(x509.UniformResourceIdentifier(_NAME))
         (tmp_path / "identity.pem").write_bytes(other.public_bytes(Encoding.PEM))
@@ -211,9 +215,9 @@ async def test_untrusted_local_evidence_stops_before_signing(
     elif problem == "name":
         record = tmp_path / "agent-registration.json"
         record.write_text(record.read_text().replace(_NAME, "ans://different.example.test"))
-    elif problem == "issuer":
+    elif problem == "origin":
         config = tmp_path / "ans-presenter.json"
-        config.write_text(config.read_text().replace("ans-ra-local", "different-ra"))
+        config.write_text(config.read_text().replace("ans-demo", "different-origin"))
     _serve(monkeypatch, responses)
     with pytest.raises(ValueError, match=reason):
         async with local_identity(tmp_path):
@@ -243,7 +247,7 @@ async def test_live_mode_never_substitutes_generated_evidence(tmp_path, code, mo
     _registration(tmp_path, x509.UniformResourceIdentifier(_NAME))
 
     async def unavailable(self, request, **kwargs):
-        assert request.url == f"http://127.0.0.1:18081{_STATUS}"
+        assert request.url == "http://127.0.0.1:18081/root-keys"
         if code is None:
             message = "TL unavailable"
             raise httpx.ConnectError(message, request=request)
@@ -251,9 +255,8 @@ async def test_live_mode_never_substitutes_generated_evidence(tmp_path, code, mo
 
     monkeypatch.setattr(httpx.AsyncClient, "send", unavailable)
     monkeypatch.setattr(sys, "argv", ["ans_demo.py", "--local-tl", str(tmp_path)])
-    async with AsyncExitStack() as stack:
-        with pytest.raises(SystemExit) as stopped:
-            await _identity(stack)
+    with pytest.raises(SystemExit) as stopped:
+        await main()
     assert stopped.value.code == 2
     output = capsys.readouterr()
     assert "ANS fixture" not in output.out
@@ -279,10 +282,10 @@ async def test_background_refresh_replaces_only_status_and_signs_its_digest(tmp_
         )
         signer.sign(request)
         assert base64.b64decode(request.headers["X-ANS-Status-Token"]) == token
-        partner = Partner(signer.evidence.binding, log)
+        partner = Partner(signer.evidence.binding, log, url=PARTNER_URL, headers={})
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=partner.app)) as client:
             assert (await client.send(request)).status_code == 200
-    assert paths == [_STATUS, _RECEIPT, _HISTORY, _STATUS]
+    assert paths == ["/root-keys", _STATUS, _RECEIPT, _HISTORY, _STATUS]
 
 
 @pytest.mark.parametrize("problem", ["gone", "revoked", "removed", "rollback", "signature"])
@@ -364,3 +367,32 @@ async def test_registration_must_select_one_current_binding(tmp_path, monkeypatc
 def test_reject_invalid_receipt_path(size, index, path):
     with pytest.raises(ValueError, match="receipt"):
         inclusion_root(b"leaf", size, index, path)
+
+
+async def test_status_rotation_uses_new_root_and_keeps_old_receipt(tmp_path, monkeypatch):
+    responses, _, claims = _registration(tmp_path, x509.DNSName(_HOST), age=160)
+    refreshed = asyncio.Event()
+    paths = _serve(monkeypatch, responses, refreshed)
+    async with local_identity(tmp_path, profile=2) as (_, signer, checkpoint):
+        old = signer.evidence
+        new = ec.generate_private_key(ec.SECP256R1())
+        spki = new.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+        kid = hashlib.sha256(spki).hexdigest()[:8]
+        responses["/root-keys"] = f"ans-demo+{kid}+".encode() + base64.b64encode(spki)
+        now = int(time.time())
+        responses[_STATUS] = _sign1(
+            new, cbor2.dumps({**claims, 3: now, 4: now + 300}), {3: STATUS_TYPE}
+        )
+        await asyncio.wait_for(refreshed.wait(), timeout=2)
+        assert signer.evidence.receipt == old.receipt
+        assert signer.evidence.status == responses[_STATUS]
+        assert paths.count("/root-keys") == 2
+        assert (
+            await checkpoint.verify_snapshot(
+                binding=old.binding,
+                receipt=old.receipt,
+                token=old.status,
+                certificate=old.certificate,
+            )
+            == old
+        )

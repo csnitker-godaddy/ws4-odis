@@ -6,7 +6,6 @@ import argparse
 import asyncio
 import io
 import json
-import tempfile
 import time
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
@@ -17,8 +16,8 @@ from uuid import uuid4
 import httpx
 import jwt
 from ans_config import local_identity, registration
-from ans_fixture import issue_identity, partner_tls
-from ans_partner import PARTNER_URL, IssueUpdate, Partner
+from ans_fixture import issue_identity, partner_sites
+from ans_partner import IssueUpdate, Partner
 from cryptography.hazmat.primitives.asymmetric import ec
 from openshell_demo import ISSUE_PREFIX, ROUTER_PORT, SUBJECT, VENDOR_PORT, _sh, build_demo_router
 from pydantic import ValidationError
@@ -38,8 +37,11 @@ from odis_harness.vault.dev import DevVault
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from ans_fixture import PartnerSite
+
     from odis_harness.bridge.ans import AnsSigner
-    from odis_harness.bridge.ans_log import TrustedLog
+    from odis_harness.bridge.ans_log import Checkpoint
+    from odis_harness.bridge.ans_peer import AnsPeer
     from odis_harness.bridge.ans_registration import AnsRegistration
     from odis_harness.bundle import Family
     from odis_harness.cli.builders import VendorClientContext
@@ -93,7 +95,7 @@ class JiraPresenter:
     context: VendorClientContext
     record: AnsRegistration
     signer: AnsSigner
-    client: httpx.AsyncClient
+    peer: AnsPeer
     calls: dict[str, tuple[str, str | None]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -120,7 +122,7 @@ class JiraPresenter:
             or ctx.family.default_mode != "strict"
             or not ctx.family.governs_tool(_TOOL.name)
             or ctx.family.vendor_mcp.egress_mode != "bridge"
-            or ctx.family.vendor_mcp.url != PARTNER_URL
+            or ctx.family.vendor_mcp.url != self.peer.url
         ):
             message = "Grant does not permit the configured Jira tool and destination"
             raise ValueError(message)
@@ -146,18 +148,27 @@ class JiraPresenter:
             return ToolResult(
                 content=[{"type": "text", "text": "Invalid label update"}], is_error=True
             )
-        request = httpx.Request("POST", PARTNER_URL, json=action.model_dump())
+        request = httpx.Request("POST", self.peer.url, json=action.model_dump())
         try:
-            handle = self.signer.sign(request)
-            self.calls[handle] = (correlation_id, None)
-            print(
-                f"[ODIS Bridge] Signed {request.method} {request.url} "
-                f"with ANS Method B v{self.signer.profile}"
-            )
-            print(f"              DPoP jti={handle}")
-            print("              Attached X-SCITT-Receipt and X-ANS-Status-Token")
-            response = await self.client.send(request, auth=None, follow_redirects=False)
-        except (ValueError, httpx.HTTPError) as exc:
+            async with self.peer.connect() as send:
+                print(
+                    f"[ODIS Bridge] Verified partner {self.peer.binding.ans_name} "
+                    f"via {self.peer.checkpoint.log.origin} on this TLS connection"
+                )
+                if self.context.bundle.expired() or not self.record.current():
+                    message = "Grant or registration expired during partner authentication"
+                    raise VendorUnreachable(message)
+                handle = self.signer.sign(request)
+                self.calls[handle] = (correlation_id, None)
+                print(
+                    f"[ODIS Bridge] Signed {request.method} {request.url} "
+                    f"with ANS Method B v{self.signer.profile}"
+                )
+                print(f"              DPoP jti={handle}")
+                print("              Attached X-SCITT-Receipt and X-ANS-Status-Token")
+                response = await send(request)
+        except ValueError as exc:
+            print("[ODIS Bridge] Refused unauthenticated or incomplete partner exchange")
             message = "Could not present the authorized request"
             raise VendorUnreachable(message) from exc
         request_id = response.headers.get("X-Request-ID")
@@ -212,7 +223,7 @@ async def _sandbox(token: str) -> int:
     return rc
 
 
-async def _identity(stack: AsyncExitStack) -> tuple[AnsRegistration, AnsSigner, TrustedLog]:
+async def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--local-tl",
@@ -229,49 +240,70 @@ async def _identity(stack: AsyncExitStack) -> tuple[AnsRegistration, AnsSigner, 
         type=int,
         help="override the configured Method B revision for this run",
     )
+    parser.add_argument(
+        "--partner", nargs="+", help="configured partners to exercise in order (default: first)"
+    )
+    parser.add_argument(
+        "--partner-tl",
+        type=Path,
+        metavar="DIR",
+        help="use existing partner registrations, logs and loopback HTTPS server material",
+    )
     args = parser.parse_args()
-    if args.local_tl is None:
-        if args.tl_port is not None or args.profile is not None:
-            parser.error("--tl-port and --profile require --local-tl")
-        print("[ANS fixture] Sample registration, generated key, status token and one-entry log")
-        record = registration()
-        signer, log = issue_identity(record.binding_for("local"))
-        return record, signer, log
-
+    if args.local_tl is None and (args.tl_port is not None or args.profile is not None):
+        parser.error("--tl-port and --profile require --local-tl")
     if args.tl_port is not None and not 1 <= args.tl_port <= _MAX_PORT:
         parser.error("--tl-port must be between 1 and 65535")
-    try:
-        return await stack.enter_async_context(
-            local_identity(args.local_tl, tl_port=args.tl_port, profile=args.profile)
-        )
-    except httpx.HTTPStatusError as exc:
-        parser.exit(2, f"TL returned HTTP {exc.response.status_code} for {exc.request.url.path}\n")
-    except httpx.HTTPError as exc:
-        parser.exit(2, f"Could not read the local TL: {exc}\n")
-    except (*EVIDENCE_ERRORS, OSError) as exc:
-        reason = str(exc) or type(exc).__name__
-        parser.exit(2, f"Invalid ANS registration or log evidence: {reason}\n")
+    async with AsyncExitStack() as stack:
+        try:
+            if args.local_tl is None:
+                print("[ANS fixture] Generated caller key, status token and one-entry log")
+                record = registration()
+                signer, checkpoint = await issue_identity(record.binding_for("local"))
+            else:
+                record, signer, checkpoint = await stack.enter_async_context(
+                    local_identity(args.local_tl, tl_port=args.tl_port, profile=args.profile)
+                )
+            sites = await partner_sites(stack, args.partner_tl, args.partner)
+        except httpx.HTTPStatusError as exc:
+            parser.exit(
+                2, f"TL returned HTTP {exc.response.status_code} for {exc.request.url.path}\n"
+            )
+        except httpx.HTTPError as exc:
+            parser.exit(2, f"Could not read the configured TL: {exc}\n")
+        except (*EVIDENCE_ERRORS, OSError) as exc:
+            reason = str(exc) or type(exc).__name__
+            parser.exit(2, f"Invalid ANS configuration or log evidence: {reason}\n")
+        binding = signer.evidence.binding
+        print(f"[ODIS registration] {record.agent_id} → {binding.ans_name}")
+        print(f"[ANS caller] TL={checkpoint.log.origin}  agentId={binding.registration_id}")
+        for site in sites:
+            rc = await _run(record, signer, checkpoint, site)
+            if rc:
+                return rc
+    return 0
 
 
-async def _run(record: AnsRegistration, signer: AnsSigner, log: TrustedLog) -> int:
-    binding = signer.evidence.binding
-    print(f"[ODIS registration] {record.agent_id} → {binding.ans_name}")
-    print(f"[ANS] RA={log.ra_id}  TL={log.origin}  agentId={binding.registration_id}")
-    partner = Partner(binding, log, profile=signer.profile)
+async def _run(
+    record: AnsRegistration, signer: AnsSigner, checkpoint: Checkpoint, site: PartnerSite
+) -> int:
+    print(f"[ANS partner] {site.peer.url}  agentId={site.peer.binding.registration_id}")
+    partner = Partner(
+        signer.evidence.binding,
+        checkpoint,
+        url=site.peer.url,
+        headers=site.headers,
+        profile=signer.profile,
+    )
     audit = io.StringIO()
-    with tempfile.TemporaryDirectory() as tmp, DevVault() as vault:
-        pem = Path(tmp) / "partner.pem"
-        tls = partner_tls(pem)
-        async with (
-            serving_http(partner.app, port=VENDOR_PORT, ssl_certfile=str(pem)),
-            httpx.AsyncClient(verify=tls, trust_env=False) as client,
-        ):
+    with DevVault() as vault:
+        async with serving_http(partner.app, port=VENDOR_PORT, ssl_certfile=str(site.pem)):
             router = await build_demo_router(
                 vault,
-                PARTNER_URL,
+                site.peer.url,
                 resolve_opa_binary(None),
                 build_audit(audit),
-                lambda ctx: JiraPresenter(ctx, record, signer, client),
+                lambda ctx: JiraPresenter(ctx, record, signer, site.peer),
             )
             router.policy_evaluator = DemoPolicy(
                 opa_binary=router.policy_evaluator.opa_binary, record=record
@@ -322,14 +354,8 @@ async def _run(record: AnsRegistration, signer: AnsSigner, log: TrustedLog) -> i
         return 1
     print(f"\n[local audit] Router {correlation} → proof {handle[:8]} → partner {partner_id[:8]}")
     print(f"[local audit] Router {refused[0]['correlation_id']} → denied before signing")
-    print("PASS — 2 tool calls, 1 signature, 1 verified HTTPS request, 1 Router denial")
+    print("PASS — 2 tool calls, 1 signature, 1 mutually verified HTTPS update, 1 Router denial")
     return 0
-
-
-async def main() -> int:
-    async with AsyncExitStack() as stack:
-        record, signer, log = await _identity(stack)
-        return await _run(record, signer, log)
 
 
 if __name__ == "__main__":

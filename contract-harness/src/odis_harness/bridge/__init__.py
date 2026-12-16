@@ -11,9 +11,10 @@ the vendor→provider credential, hydrated at runtime and never persisted.
 holds the ODIS-CC-06 audit anchor for the exchange (`ExchangeAuditAnchor`,
 `CredentialHandle`); `fixtures` holds the in-process stand-in.
 
-The OpenShell example's ANS presenter uses `ans_registration` to select a public
-identity, `ans_status` and `ans_log` to maintain verified evidence, and `ans`
-to sign the final HTTPS request.
+The OpenShell example's ANS presenter selects a caller in `ans_registration`,
+maintains its evidence in `ans_status`, authenticates the destination in
+`ans_peer` and signs the final HTTPS request in `ans`. Both identities use
+the per-registry verification keys and signed checkpoints in `ans_log`.
 """
 
 from __future__ import annotations

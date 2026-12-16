@@ -1,17 +1,20 @@
-"""Offline ANS verification using pinned TL keys and a signed checkpoint."""
+"""Per-log ANS trust, signed checkpoints and local verification of peer evidence."""
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import io
 import json
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import cbor2
+import httpx
+import structlog
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes
@@ -35,7 +38,12 @@ STATUS_TYPE = "application/ans-status-token+cbor"
 COSE_SIGN1 = 18
 ES256 = -7
 _SHA256_SIZE = 32
+_KID_SIZE = 4
+_VALID_IDENTITY_CERTS = 6
+_VALID_SERVER_CERTS = 7
 _MAX_TREE_SIZE = (1 << 63) - 1
+_REFRESH_COOLDOWN = 300
+_LOG = structlog.get_logger(__name__)
 EVIDENCE_ERRORS = (
     ValueError,
     TypeError,
@@ -93,10 +101,10 @@ def _check_signing_usage(certificate: x509.Certificate) -> None:
 
 def key_id(public: ec.EllipticCurvePublicKey) -> bytes:
     spki = public.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
-    return hashlib.sha256(spki).digest()[:4]
+    return hashlib.sha256(spki).digest()[:_KID_SIZE]
 
 
-def _pinned_keys(text: str, origin: str) -> dict[bytes, ec.EllipticCurvePublicKey]:
+def _parse_keys(text: str, origin: str) -> dict[bytes, ec.EllipticCurvePublicKey]:
     keys: dict[bytes, ec.EllipticCurvePublicKey] = {}
     for line in text.splitlines():
         name, kid, encoded = line.split("+", 2)
@@ -109,12 +117,15 @@ def _pinned_keys(text: str, origin: str) -> dict[bytes, ec.EllipticCurvePublicKe
             raise TypeError(message)
         identifier = key_id(key)
         if name != origin or identifier.hex() != kid.lower():
-            message = "TL key does not match the pinned origin or key ID"
+            message = "TL key does not match the configured origin or key ID"
             raise ValueError(message)
         if identifier in keys and keys[identifier] != key:
-            message = "Conflicting pinned keys for the same TL key ID"
+            message = "Conflicting keys for the same TL key ID"
             raise ValueError(message)
         keys[identifier] = key
+    if not keys:
+        message = "Empty TL root key set"
+        raise ValueError(message)
     return keys
 
 
@@ -149,18 +160,86 @@ def inclusion_root(leaf: bytes, size: int, index: int, path: Sequence[bytes]) ->
     return root
 
 
-@dataclass(frozen=True)
+@dataclass(kw_only=True)
 class TrustedLog:
-    """One registry's issuing RA, pinned log keys and authenticated tree head."""
+    """All registrations in this registry share one additive key cache."""
 
+    registry: str
     origin: str
-    keys: dict[bytes, ec.EllipticCurvePublicKey]
+    client: httpx.AsyncClient
+    _keys: dict[bytes, ec.EllipticCurvePublicKey] = field(default_factory=dict, init=False)
+    _refresh: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
+    _retry_at: float = field(default=0, init=False)
+
+    def __post_init__(self) -> None:
+        url = self.client.base_url
+        local_http = url.scheme == "http" and url.host in {"127.0.0.1", "::1"}
+        if (
+            not url.host
+            or url.userinfo
+            or url.raw_path != b"/"
+            or url.fragment
+            or (url.scheme != "https" and not local_http)
+        ):
+            message = "Expected an HTTPS TL origin or an explicit loopback HTTP address"
+            raise ValueError(message)
+
+    async def get(self, path: str) -> bytes:
+        response = await self.client.get(path, follow_redirects=False)
+        return response.raise_for_status().content
+
+    async def bootstrap(self, pinned_keys: str | None = None) -> None:
+        if pinned_keys is not None:
+            self._keys = _parse_keys(pinned_keys, self.origin)
+            self._retry_at = float("inf")
+        else:
+            await self._fetch_keys()
+
+    async def _fetch_keys(self) -> None:
+        lines = (await self.get("/root-keys")).decode("ascii")
+        for kid, key in _parse_keys(lines, self.origin).items():
+            if self._keys.setdefault(kid, key) != key:
+                _LOG.warning("ans.keys.conflict", origin=self.origin, kid=kid.hex())
+
+    async def key(self, kid: bytes) -> ec.EllipticCurvePublicKey:
+        if not isinstance(kid, bytes) or len(kid) != _KID_SIZE:
+            message = "Expected a four-byte TL key ID"
+            raise ValueError(message)
+        if kid in self._keys:
+            return self._keys[kid]
+        async with self._refresh:
+            now = time.monotonic()
+            if kid not in self._keys and now >= self._retry_at:
+                self._retry_at = now + _REFRESH_COOLDOWN
+                try:
+                    await self._fetch_keys()
+                except (httpx.HTTPError, *EVIDENCE_ERRORS) as exc:
+                    _LOG.warning(
+                        "ans.keys.refresh_failed", origin=self.origin, error=type(exc).__name__
+                    )
+        if kid not in self._keys:
+            message = "Unknown TL signing key"
+            raise ValueError(message)
+        return self._keys[kid]
+
+    async def checkpoint(self, receipt: bytes) -> Checkpoint:
+        size = receipt_tree_size(receipt)
+        history = await self.get(
+            f"/v1/log/checkpoint/history?fromSize={size}&toSize={size}&limit=1"
+        )
+        return await Checkpoint.from_history(self, history)
+
+
+@dataclass(frozen=True)
+class Checkpoint:
+    """A signed tree head for one receipt size, independent of the current TL key."""
+
+    log: TrustedLog
     size: int
     root: bytes
-    ra_id: str
 
     @classmethod
-    def from_history(cls, pinned_keys: str, history: bytes, *, ra_id: str) -> TrustedLog:
+    async def from_history(cls, log: TrustedLog, history: bytes) -> Checkpoint:
         checkpoints = json.loads(history)["checkpoints"]
         if len(checkpoints) != 1:
             message = "Expected one checkpoint for the receipt's tree size"
@@ -171,37 +250,36 @@ class TrustedLog:
             message = "Expected signed checkpoint text"
             raise TypeError(message)
         origin, size, root = body.splitlines()
-        keys = _pinned_keys(pinned_keys, origin)
-        # Only a pinned signature over the note authenticates the tree head.
+        if origin != log.origin:
+            message = "Checkpoint origin does not match the configured TL"
+            raise ValueError(message)
         for entry in checkpoint["signatures"]:
             if entry["signatureType"] not in ("c2sp", "C2SP") or entry["signerName"] != origin:
                 continue
             signature = base64.b64decode(entry["rawSignature"], validate=True)
-            key = keys.get(signature[:4])
-            if key is None:
-                continue
             try:
-                key.verify(signature[4:], body.encode("ascii"), ec.ECDSA(hashes.SHA256()))
-            except InvalidSignature:
+                key = await log.key(signature[:_KID_SIZE])
+                key.verify(signature[_KID_SIZE:], body.encode("ascii"), ec.ECDSA(hashes.SHA256()))
+            except (InvalidSignature, ValueError):
                 continue
-            return cls(origin, keys, int(size), base64.b64decode(root, validate=True), ra_id)
-        message = "No valid TL checkpoint signature from the pinned log"
+            return cls(log, int(size), base64.b64decode(root, validate=True))
+        message = "No valid TL checkpoint signature from the configured log"
         raise ValueError(message)
 
-    def _verify_sign1(self, raw: bytes, *, receipt: bool) -> bytes:
+    async def _verify_sign1(self, raw: bytes, *, receipt: bool) -> bytes:
         protected, proof, payload, signature = _sign1(raw).value
         headers = _decode(protected)
         if not isinstance(headers, Mapping) or not isinstance(proof, Mapping):
             message = "Expected COSE header maps"
             raise TypeError(message)
-        key = self.keys.get(headers[4])
-        if key is None or headers[1] != ES256 or not isinstance(payload, bytes):
+        if headers[1] != ES256 or not isinstance(payload, bytes):
             message = "Unexpected COSE envelope or signing key"
             raise ValueError(message)
+        key = await self.log.key(headers[4])
         signed = cbor2.dumps(["Signature1", protected, b"", payload])
         key.verify(raw_to_der_signature(signature, key.curve), signed, ec.ECDSA(hashes.SHA256()))
         claims = headers.get(15, {})
-        if not isinstance(claims, Mapping) or claims.get(1, self.origin) != self.origin:
+        if not isinstance(claims, Mapping) or claims.get(1, self.log.origin) != self.log.origin:
             message = "COSE issuer does not match the trusted log"
             raise ValueError(message)
         if receipt:
@@ -219,23 +297,34 @@ class TrustedLog:
             raise ValueError(message)
         return payload
 
-    def verify_snapshot(
+    async def _verify_binding(
         self,
         *,
         binding: AnsBinding,
         receipt: bytes,
         token: bytes,
         certificate: x509.Certificate,
-        profile: int = METHOD_B_V2,
-    ) -> AnsEvidence:
-        envelope = json.loads(self._verify_sign1(receipt, receipt=True))
+        server_host: str | None = None,
+    ) -> tuple[AnsEvidence, str]:
+        if binding.registry != self.log.registry:
+            message = "ANS binding belongs to a different registry"
+            raise ValueError(message)
+        envelope = json.loads(await self._verify_sign1(receipt, receipt=True))
         event = envelope["payload"]["producer"]["event"]
-        status = _decode(self._verify_sign1(token, receipt=False))
+        status = _decode(await self._verify_sign1(token, receipt=False))
         if not isinstance(status, Mapping):
             message = "Expected an ANS status map"
             raise TypeError(message)
         agent = event["agent"]
-        host = agent["host"].lower()
+        host = agent["host"]
+        if (
+            not isinstance(host, str)
+            or not isinstance(event["ansName"], str)
+            or not isinstance(status[5], str)
+        ):
+            message = "Invalid ANS name or host"
+            raise TypeError(message)
+        host = host.lower()
         version = f"v{agent['version']}." if "version" in agent else ""
         name = f"ans://{version}{host}"
         evidence = AnsEvidence(
@@ -249,18 +338,51 @@ class TrustedLog:
         now = int(time.time())
         digest = certificate.fingerprint(hashes.SHA256())
         fingerprints = (digest, "SHA256:" + digest.hex())
+        certs = _VALID_IDENTITY_CERTS if server_host is None else _VALID_SERVER_CERTS
         if not (
-            event["raId"] == self.ra_id
-            and event["ansId"] == status[1] == str(binding.registration_id)
-            and event["ansName"].lower() == status[5].lower() == name == binding.ans_name
+            event["ansId"] == status[1] == str(binding.registration_id)
+            and event["ansName"].lower() == status[5].lower() == name == binding.ans_name.lower()
             and status[2] == "ACTIVE"
             and type(status[3]) is int
             and type(status[4]) is int
             and evidence.current(now)
-            and any(entry[1] in fingerprints for entry in status[6])
+            and (server_host is None or host == server_host.lower())
+            and any(entry[1] in fingerprints for entry in status[certs])
         ):
-            message = "ANS registration, ACTIVE status or identity certificate mismatch"
+            message = "ANS registration, ACTIVE status, host or certificate mismatch"
             raise ValueError(message)
+        return evidence, host
+
+    async def verify_server(
+        self,
+        *,
+        binding: AnsBinding,
+        receipt: bytes,
+        token: bytes,
+        certificate: x509.Certificate,
+        host: str,
+    ) -> None:
+        """Bind the peer evidence to the TLS-verified leaf and intended DNS name."""
+        if not host:
+            message = "Expected a TLS server hostname"
+            raise ValueError(message)
+        await self._verify_binding(
+            binding=binding, receipt=receipt, token=token, certificate=certificate, server_host=host
+        )
+
+    async def verify_snapshot(
+        self,
+        *,
+        binding: AnsBinding,
+        receipt: bytes,
+        token: bytes,
+        certificate: x509.Certificate,
+        profile: int = METHOD_B_V2,
+    ) -> AnsEvidence:
+        evidence, host = await self._verify_binding(
+            binding=binding, receipt=receipt, token=token, certificate=certificate
+        )
+        name = binding.ans_name.lower()
         _check_signing_usage(certificate)
         sans = certificate.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
         dns = [value.lower() for value in sans.get_values_for_type(x509.DNSName)]
@@ -271,7 +393,7 @@ class TrustedLog:
         ]
         if profile == METHOD_B_V1:
             # spec-v0.1 §7.5 binds the dedicated credential by its full ANS URI.
-            if not version or uris != [name]:
+            if name == f"ans://{host}" or uris != [name]:
                 message = "Method B v1 requires the registered versioned ANS URI SAN"
                 raise ValueError(message)
         elif profile != METHOD_B_V2 or host not in dns or any(uri != name for uri in uris):
