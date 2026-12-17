@@ -111,8 +111,18 @@ to [ans-trust.json](ans-trust.json). Each key is an exact canonical HTTPS URL.
 Its value specifies `registry`, `ans_name` and `registration_id`. A pin can
 restrict an authorized destination. It cannot add a trusted log or authorize a URL.
 
-This example requires the partner to support that `HEAD` exchange and return
-both SCITT headers on both responses. It rejects missing or invalid evidence,
+The partner proves its registration in one of two ways. If its `HEAD` response
+carries `X-SCITT-Receipt` or `X-ANS-Status-Token`, the Bridge uses those headers
+and nothing else, so a missing or invalid header is refused. If it carries
+neither, the Bridge follows the badge tier of
+[ANS-6 §5.1](https://github.com/agentnameservice/ans-spec/blob/main/spec/ans-6-agent-authentication.md):
+it looks up the `_ans-badge` TXT record for the host (over DNS over HTTPS by
+default), takes only a badge URL on a configured log, fetches that
+registration's receipt and status token from the log, and checks them against
+the served certificate exactly as for headers. `agent.webmesh.ai` sends no
+headers and verifies this way. A partner with neither is not contacted further.
+
+The Bridge rejects missing or invalid evidence,
 does not follow redirects and never retries a signed update. If the final
 response fails verification, the partner may already have applied the change.
 

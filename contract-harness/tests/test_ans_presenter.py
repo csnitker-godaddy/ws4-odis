@@ -28,6 +28,7 @@ from starlette.routing import Route
 
 from odis_harness.bridge.ans import AnsSigner, evidence_headers, read_evidence
 from odis_harness.bridge.ans_log import TrustedLog
+from odis_harness.bridge.ans_peer import doh_txt
 from odis_harness.cli.builders import VendorClientContext
 from odis_harness.mcp_forwarder.identity import CallerIdentity
 from odis_harness.mcp_forwarder.router import McpRefusal
@@ -559,3 +560,190 @@ async def test_delegation_withdrawn_during_partner_authentication_is_not_signed_
             await adapter.call_tool("update_issue", _ACTION, correlation_id="local")
     assert seen == ["HEAD"]
     assert not adapter.calls
+
+
+_BADGE = (
+    "v=ans-badge1; version=v1.0.0; "
+    f"url=https://tl.east.example.test/v1/agents/{_EAST.binding.registration_id}"
+)
+
+
+def _resolver(*records):
+    asked = []
+
+    async def resolve(name):
+        asked.append(name)
+        return records
+
+    return asked, resolve
+
+
+async def _badge_call(site, peer, headers=None, pem=None):
+    """Run one approved call against a partner that serves the given evidence headers."""
+    signer, caller_log = await issue_identity(_BINDING)
+    partner = Partner(_BINDING, caller_log, url=peer.url, headers=headers or {})
+    adapter = JiraPresenter(_context(peer.url), _RECORD, signer, peer)
+    certfile = str(pem or site.pem)
+    async with serving_http(partner.app, port=httpx.URL(peer.url).port, ssl_certfile=certfile):
+        try:
+            result = await adapter.call_tool("update_issue", _ACTION, correlation_id="local")
+        except VendorUnreachable:
+            result = None
+    return result, adapter, partner
+
+
+@pytest.mark.parametrize(
+    "records",
+    [
+        [_BADGE],
+        ["v=other1; url=https://tl.east.example.test/", _BADGE.replace(" ", "")],
+        [_BADGE.replace("tl.east", "tl.west"), _BADGE],
+    ],
+)
+async def test_partner_without_evidence_headers_is_verified_from_its_badge(site, records):
+    asked, resolve = _resolver(*records)
+    result, adapter, partner = await _badge_call(site, replace(site.peer, resolve_txt=resolve))
+    assert result is not None
+    assert not result.is_error
+    assert asked == ["_ans-badge.jira.east.example.test"]
+    assert partner.accepted.keys() == adapter.calls.keys()
+    assert [request_id for _, request_id in adapter.calls.values()] == list(
+        partner.accepted.values()
+    )
+
+
+@pytest.mark.parametrize(
+    "records",
+    [
+        [],
+        [_BADGE.replace("v=ans-badge1", "v=ans-badge2")],
+        [_BADGE.partition("; url=")[0]],
+        [_BADGE.replace("version=v1.0.0", "version=")],
+        [_BADGE.replace("version=v1.0.0", "version=v2.0.0")],
+        [_BADGE.replace("version=v1.0.0; ", "")],
+        [_BADGE.replace(str(_EAST.binding.registration_id), str(uuid4()))],
+        [_BADGE.replace("/v1/agents/", "/v1/agents/x/")],
+    ],
+)
+async def test_partner_without_headers_or_a_valid_badge_is_refused(site, records):
+    _, resolve = _resolver(*records)
+    result, adapter, partner = await _badge_call(site, replace(site.peer, resolve_txt=resolve))
+    assert result is None
+    assert not adapter.calls
+    assert not partner.requests
+    assert not partner.labels
+
+
+@pytest.mark.parametrize(
+    "host", ["tl.evil.test", "tl.east.example.test:8443", "tl.east.example.test.evil.test"]
+)
+async def test_badge_on_an_untrusted_log_is_refused_before_any_fetch(site, monkeypatch, host):
+    fetched = []
+    original = TrustedLog.get
+
+    async def get(self, path):
+        # Only the partner's configured logs; the caller's own log is a separate fixture.
+        if any(self is log for log in site.peer.logs.values()):
+            fetched.append(path)
+        return await original(self, path)
+
+    monkeypatch.setattr(TrustedLog, "get", get)
+    _, resolve = _resolver(_BADGE.replace("tl.east.example.test", host))
+    result, adapter, partner = await _badge_call(site, replace(site.peer, resolve_txt=resolve))
+    assert result is None
+    assert fetched == []
+    assert not adapter.calls
+    assert not partner.requests
+
+
+async def test_badge_evidence_must_carry_the_registration_id_it_was_fetched_for(
+    site, monkeypatch
+):
+    # A log answers the locator's path with another registration's sealed evidence.
+    other = str(uuid4())
+    original = TrustedLog.get
+
+    async def get(self, path):
+        return await original(self, path.replace(other, str(_EAST.binding.registration_id)))
+
+    monkeypatch.setattr(TrustedLog, "get", get)
+    _, resolve = _resolver(_BADGE.replace(str(_EAST.binding.registration_id), other))
+    result, adapter, partner = await _badge_call(site, replace(site.peer, resolve_txt=resolve))
+    assert result is None
+    assert not adapter.calls
+    assert not partner.requests
+
+
+async def test_badge_registration_must_list_the_served_certificate(site, tmp_path):
+    # This leaf is trusted for the right DNS name, but absent from validServerCerts.
+    pem = tmp_path / "other.pem"
+    tls = generate(_EAST.binding).partner_tls(pem)
+    _, resolve = _resolver(_BADGE)
+    peer = replace(site.peer, tls=tls, resolve_txt=resolve)
+    result, adapter, partner = await _badge_call(site, peer, pem=pem)
+    assert result is None
+    assert not adapter.calls
+    assert not partner.requests
+
+
+async def test_badge_must_match_a_configured_pin(site):
+    _, resolve = _resolver(_BADGE)
+    pin = _EAST.binding.model_copy(update={"registration_id": uuid4()})
+    peer = replace(site.peer, expected=pin, resolve_txt=resolve)
+    result, adapter, partner = await _badge_call(site, peer)
+    assert result is None
+    assert not adapter.calls
+    assert not partner.requests
+
+
+@pytest.mark.parametrize("problem", ["valid", "missing", "invalid"])
+async def test_evidence_headers_present_never_fall_back_to_the_badge(site, problem):
+    asked, resolve = _resolver(_BADGE)
+    headers = site.headers.copy()
+    if problem == "missing":
+        headers.pop("X-SCITT-Receipt")
+    elif problem == "invalid":
+        headers["X-ANS-Status-Token"] = "invalid"
+    peer = replace(site.peer, resolve_txt=resolve)
+    result, adapter, partner = await _badge_call(site, peer, headers=headers)
+    assert asked == []
+    if problem == "valid":
+        assert result is not None
+        assert not result.is_error
+        assert partner.accepted.keys() == adapter.calls.keys()
+    else:
+        assert result is None
+        assert not adapter.calls
+        assert not partner.requests
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        (
+            {"Status": 0, "Answer": [{"type": 16, "data": '"v=ans-badge1; " "url=https://t/"'}]},
+            ("v=ans-badge1; url=https://t/",),
+        ),
+        ({"Status": 0, "Answer": [{"type": 5, "data": "alias.example."}]}, ()),
+        ({"Status": 3}, ()),
+    ],
+)
+async def test_default_resolver_reads_txt_strings_over_https(answer, expected):
+    seen = []
+
+    def serve(request):
+        seen.append(request)
+        return httpx.Response(200, json=answer)
+
+    records = await doh_txt("_ans-badge.agent.example", transport=httpx.MockTransport(serve))
+    assert records == expected
+    [request] = seen
+    assert request.url.scheme == "https"
+    assert request.url.params["name"] == "_ans-badge.agent.example"
+    assert request.url.params["type"] == "TXT"
+
+
+async def test_default_resolver_refuses_a_failed_lookup():
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json={"Status": 2}))
+    with pytest.raises(ValueError, match="TXT"):
+        await doh_txt("_ans-badge.agent.example", transport=transport)

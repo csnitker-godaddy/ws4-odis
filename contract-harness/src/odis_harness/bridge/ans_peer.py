@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import ssl
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 import httpcore
 import httpx
@@ -16,11 +18,54 @@ from odis_harness.bridge.ans import read_evidence
 from odis_harness.bridge.ans_log import EVIDENCE_ERRORS, TrustedLog
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 
     from odis_harness.bridge.ans_registration import AnsBinding
 
     Send = Callable[[httpx.Request], Awaitable[httpx.Response]]
+    ResolveTxt = Callable[[str], Awaitable[Sequence[str]]]
+
+_EVIDENCE_HEADERS = frozenset({"x-scitt-receipt", "x-ans-status-token"})
+_TXT = 16
+_NXDOMAIN = 3
+_QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"')
+
+
+async def doh_txt(
+    name: str, *, transport: httpx.AsyncBaseTransport | None = None
+) -> tuple[str, ...]:
+    """Public TXT strings for a name, over DNS over HTTPS: the lock file has no DNS package."""
+    async with httpx.AsyncClient(
+        base_url="https://cloudflare-dns.com", trust_env=False, timeout=5, transport=transport
+    ) as client:
+        response = await client.get(
+            "/dns-query",
+            params={"name": name, "type": "TXT"},
+            headers={"accept": "application/dns-json"},
+            follow_redirects=False,
+        )
+    answer = response.raise_for_status().json()
+    if answer.get("Status") == _NXDOMAIN:
+        return ()
+    if answer.get("Status") != 0:
+        message = f"TXT lookup for {name} failed"
+        raise ValueError(message)
+    records = []
+    for entry in answer.get("Answer", []):
+        if entry.get("type") == _TXT and isinstance(entry.get("data"), str):
+            # One TXT record can arrive as several quoted character strings.
+            parts = _QUOTED.findall(entry["data"])
+            records.append("".join(parts) if parts else entry["data"])
+    return tuple(records)
+
+
+@dataclass(frozen=True)
+class _Badge:
+    """Evidence fetched from a trusted log for one `_ans-badge` locator (ANS-6 §4.2)."""
+
+    log: TrustedLog
+    receipt: bytes
+    token: bytes
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -32,6 +77,8 @@ class AnsPeer:
     expected: AnsBinding | None = None
     tls: ssl.SSLContext = field(default_factory=ssl.create_default_context)
     network: httpcore.AsyncNetworkBackend | None = None
+    #: TXT lookup for the badge fallback, used only when a partner sends no evidence headers.
+    resolve_txt: ResolveTxt = doh_txt
 
     def __post_init__(self) -> None:
         url = httpx.URL(self.url)
@@ -48,8 +95,12 @@ class AnsPeer:
             raise ValueError(message)
 
     async def _verify(
-        self, response: httpcore.Response, host: str, expected: AnsBinding | None
-    ) -> AnsBinding:
+        self,
+        response: httpcore.Response,
+        host: str,
+        expected: AnsBinding | None,
+        badge: _Badge | None = None,
+    ) -> tuple[AnsBinding, _Badge | None]:
         stream = response.extensions.get("network_stream")
         session = stream.get_extra_info("ssl_object") if stream else None
         if (
@@ -61,11 +112,91 @@ class AnsPeer:
             message = "Expected a TLS connection verified for the ANS destination"
             raise ValueError(message)
         leaf = x509.load_der_x509_certificate(session.getpeercert(binary_form=True))
-        receipt, token = read_evidence(httpx.Headers(response.headers))
-        log = TrustedLog.for_receipt(self.logs, receipt)
-        return await log.verify_server(
-            binding=expected, certificate=leaf, receipt=receipt, token=token, host=host
-        )
+        headers = httpx.Headers(response.headers)
+        # A partner that sends either header chose that path; a bad header never falls back.
+        if _EVIDENCE_HEADERS & headers.keys():
+            receipt, token = read_evidence(headers)
+            log = TrustedLog.for_receipt(self.logs, receipt)
+            binding = await log.verify_server(
+                binding=expected, certificate=leaf, receipt=receipt, token=token, host=host
+            )
+            return binding, None
+        if badge is not None:
+            # The same connection already authenticated by the badge: reuse its evidence.
+            binding = await badge.log.verify_server(
+                binding=expected,
+                certificate=leaf,
+                receipt=badge.receipt,
+                token=badge.token,
+                host=host,
+            )
+            return binding, badge
+        return await self._from_badge(leaf, host, expected)
+
+    def _locate(self, record: str, host: str) -> tuple[TrustedLog, str, str] | None:
+        """ANS-6 §4.2: parse a locator and accept only a URL on a configured log."""
+        fields: dict[str, str] = {}
+        for part in record.split(";"):
+            key, _, value = part.strip().partition("=")
+            fields.setdefault(key.strip(), value.strip())
+        version = fields.get("version")
+        # A malformed version selects a name no registration carries, so it fails below.
+        if fields.get("v") != "ans-badge1" or "url" not in fields:
+            return None
+        url = httpx.URL(fields["url"])
+        segments = url.path.split("/")
+        matches = [
+            log
+            for log in self.logs.values()
+            if (url.scheme, url.host, url.port)
+            == (log.client.base_url.scheme, log.client.base_url.host, log.client.base_url.port)
+        ]
+        if (
+            len(matches) != 1
+            or url.userinfo
+            or url.query
+            or url.fragment
+            or len(segments) != 4  # noqa: PLR2004 - "", "v1", "agents", the registration ID
+            or segments[:3] != ["", "v1", "agents"]
+        ):
+            return None
+        try:
+            registration_id = str(UUID(segments[3]))
+        except ValueError:
+            return None
+        prefix = f"v{version.removeprefix('v')}." if version is not None else ""
+        return matches[0], registration_id, f"ans://{prefix}{host}"
+
+    async def _from_badge(
+        self, leaf: x509.Certificate, host: str, expected: AnsBinding | None
+    ) -> tuple[AnsBinding, _Badge]:
+        """ANS-6 §5.1: authenticate a partner that sends no evidence headers."""
+        records = await self.resolve_txt(f"_ans-badge.{host}")
+        for record in records:
+            located = self._locate(record, host)
+            if located is None:
+                continue
+            log, registration_id, name = located
+            path = f"/v1/agents/{registration_id}"
+            try:
+                badge = _Badge(
+                    log=log,
+                    receipt=await log.get(f"{path}/receipt"),
+                    token=await log.get(f"{path}/status-token"),
+                )
+                binding = await log.verify_server(
+                    binding=expected,
+                    certificate=leaf,
+                    receipt=badge.receipt,
+                    token=badge.token,
+                    host=host,
+                )
+            except (*EVIDENCE_ERRORS, httpx.HTTPError):
+                continue
+            if str(binding.registration_id) == registration_id and binding.ans_name.lower() == name:
+                return binding, badge
+        message = "No evidence headers and no _ans-badge record that authenticates the partner"
+        raise ValueError(message)
 
     @asynccontextmanager
     async def connect(self) -> AsyncIterator[tuple[AnsBinding, Send]]:
@@ -87,7 +218,7 @@ class AnsPeer:
                 if not httpx.codes.is_success(head.status) or not connection.is_available():
                     message = "Partner did not accept the ANS preflight"
                     raise ValueError(message)
-                identity = await self._verify(head, host, self.expected)
+                identity, badge = await self._verify(head, host, self.expected)
 
                 async def send(request: httpx.Request) -> httpx.Response:
                     if request.url != url or request.headers.get("host") != authority:
@@ -96,7 +227,7 @@ class AnsPeer:
                     async with connection.stream(
                         request.method, target, headers=request.headers.raw, content=request.content
                     ) as reply:
-                        await self._verify(reply, host, identity)
+                        await self._verify(reply, host, identity, badge)
                         return httpx.Response(
                             reply.status,
                             headers=reply.headers,
