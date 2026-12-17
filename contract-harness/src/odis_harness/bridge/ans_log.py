@@ -259,6 +259,11 @@ class TrustedLog:
         if not isinstance(body, str) or not isinstance(signatures, list):
             message = "Expected signed checkpoint text and signatures"
             raise TypeError(message)
+        # Some logs return the whole signed note here. Only the text before the
+        # first blank line was signed, and it ends with a newline.
+        head, blank, _ = body.partition("\n\n")
+        if blank:
+            body = head + "\n"
         origin, signed_size, root = body.splitlines()
         if origin != self.origin:
             message = "Checkpoint origin does not match the configured TL"
@@ -343,7 +348,13 @@ class TrustedLog:
             message = "Invalid ANS name or host"
             raise TypeError(message)
         host = host.lower()
-        version = f"v{agent['version']}." if "version" in agent else ""
+        version = ""
+        if "version" in agent:
+            if not isinstance(agent["version"], str):
+                message = "Invalid ANS version"
+                raise TypeError(message)
+            # V1 and V2 events seal the version with or without its leading "v".
+            version = f"v{agent['version'].removeprefix('v')}."
         name = f"ans://{version}{host}"
         if binding is None:
             binding = AnsBinding(

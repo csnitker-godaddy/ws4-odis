@@ -102,6 +102,28 @@ def _registration(directory, san, *, status="ACTIVE", age=0):
     return responses, log, token
 
 
+def _reseal(responses, log, change):
+    """Rebuild the receipt and its signed checkpoint after changing the sealed event."""
+    tag = cbor2.loads(responses[_RECEIPT])
+    envelope = json.loads(tag.value[2])
+    change(envelope["payload"]["producer"]["event"])
+    leaf = json.dumps(envelope).encode()
+    sibling = hashlib.sha256(b"left subtree").digest()
+    root = hashlib.sha256(b"\x01" + sibling + hashlib.sha256(b"\x00" + leaf).digest()).digest()
+    body = b"ans-demo\n3\n" + base64.b64encode(root) + b"\n"
+    spki = log.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+    kid = hashlib.sha256(spki).digest()[:4]
+    signature = kid + log.sign(body, ec.ECDSA(hashes.SHA256()))
+    history = json.loads(responses[_HISTORY])
+    history["checkpoints"][0].update(checkpointText=body.decode("ascii"))
+    history["checkpoints"][0]["signatures"][0]["rawSignature"] = base64.b64encode(signature).decode()
+    responses[_HISTORY] = json.dumps(history).encode()
+    now = int(time.time())
+    responses[_RECEIPT] = _sign1(
+        log, leaf, {395: 1, 15: {1: "ans-demo", 6: now}}, {396: {-1: 3, -2: 2, -3: [sibling]}}
+    )
+
+
 def _serve(monkeypatch, responses, refreshed=None, *, port=18081):
     paths = []
 
@@ -396,3 +418,39 @@ async def test_status_rotation_uses_new_root_and_keeps_old_receipt(tmp_path, mon
             )
             == old
         )
+
+
+async def test_checkpoint_text_may_carry_its_signature_lines(tmp_path, monkeypatch):
+    # Some logs return the whole signed note in `checkpointText`: the three body
+    # lines, a blank line, then one line per signature. The body is still what
+    # was signed, so the receipt must verify exactly as it does for a bare body.
+    responses, _, _ = _registration(tmp_path, x509.UniformResourceIdentifier(_NAME))
+    history = json.loads(responses[_HISTORY])
+    checkpoint = history["checkpoints"][0]
+    body = checkpoint["checkpointText"]
+    checkpoint["checkpointText"] = (
+        body + "\n" + "".join(f"— ans-demo {s['rawSignature']}\n" for s in checkpoint["signatures"])
+    )
+    responses[_HISTORY] = json.dumps(history).encode()
+    _serve(monkeypatch, responses)
+    async with local_identity(tmp_path) as (_, signer, _):
+        assert signer.evidence.binding.ans_name == _NAME
+
+
+@pytest.mark.parametrize("version", ["2.3.0", "v2.3.0"])
+async def test_sealed_event_version_may_be_bare_or_v_prefixed(tmp_path, monkeypatch, version):
+    # The V2 response schema: "Sealed events use both bare and v-prefixed versions".
+    responses, key, _ = _registration(tmp_path, x509.UniformResourceIdentifier(_NAME))
+    _reseal(responses, key, lambda event: event["agent"].update(version=version))
+    _serve(monkeypatch, responses)
+    async with local_identity(tmp_path) as (_, signer, _):
+        assert signer.evidence.binding.ans_name == _NAME
+
+
+async def test_event_name_must_still_match_its_own_host_and_version(tmp_path, monkeypatch):
+    responses, key, _ = _registration(tmp_path, x509.UniformResourceIdentifier(_NAME))
+    _reseal(responses, key, lambda event: event["agent"].update(version="9.9.9"))
+    _serve(monkeypatch, responses)
+    with pytest.raises(ValueError, match="mismatch"):
+        async with local_identity(tmp_path):
+            pass
