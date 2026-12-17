@@ -50,6 +50,18 @@ def read_evidence(headers: httpx.Headers) -> tuple[bytes, bytes]:
     return base64.b64decode(receipt, validate=True), base64.b64decode(token, validate=True)
 
 
+_MAX_STATUS_AGE = 300
+
+
+def check_status_age(limit: object) -> None:
+    """None, or whole seconds up to the 300 ODIS allows a revocation to take effect."""
+    if limit is not None and (
+        type(limit) is not int or not 1 <= limit <= _MAX_STATUS_AGE
+    ):
+        message = "max_status_age must be None or an integer from 1 to 300"
+        raise ValueError(message)
+
+
 def _digest(data: bytes) -> str:
     return base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
 
@@ -83,6 +95,7 @@ class AnsSigner:
     _withdrawn: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
+        check_status_age(self.max_status_age)
         if type(self.profile) is not int or self.profile not in (METHOD_B_V1, METHOD_B_V2):
             message = "Unsupported ANS Method B revision"
             raise ValueError(message)

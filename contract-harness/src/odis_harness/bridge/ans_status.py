@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import httpx
 import structlog
 
-from odis_harness.bridge.ans import AnsSigner
+from odis_harness.bridge.ans import AnsSigner, check_status_age
 from odis_harness.bridge.ans_log import EVIDENCE_ERRORS
 
 if TYPE_CHECKING:
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from odis_harness.bridge.ans_registration import AnsBinding
 
 _LOG = structlog.get_logger(__name__)
+_PAST_DEADLINE_RETRY = 5.0
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -36,6 +37,9 @@ class AnsIdentity:
     binding: AnsBinding
     profile: int
     max_status_age: int | None = None
+
+    def __post_init__(self) -> None:
+        check_status_age(self.max_status_age)
 
     def _deadline(self, evidence: AnsEvidence) -> float:
         """When signing on this evidence stops: its expiry, or the declared age if sooner."""
@@ -118,6 +122,9 @@ class AnsIdentity:
             remaining = self._deadline(current) - time.time()
             if remaining > 0:
                 delay = min(delay, remaining, max(1.0, remaining / 2))
+            else:
+                # Signing is already refused; retry soon so it resumes once the log rotates.
+                delay = min(delay, _PAST_DEADLINE_RETRY)
             _LOG.info(
                 "ans.status.retry", delay_seconds=round(delay, 2), expires_at=current.expires_at
             )

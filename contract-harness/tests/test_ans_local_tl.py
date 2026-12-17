@@ -28,8 +28,9 @@ from cryptography.hazmat.primitives.serialization import (
 )
 from structlog.testing import capture_logs
 
-from odis_harness.bridge import ans
+from odis_harness.bridge import ans, ans_status
 from odis_harness.bridge.ans_log import STATUS_TYPE, inclusion_root
+from odis_harness.bridge.ans_status import AnsIdentity
 from odis_harness.paths import repo_root
 
 PARTNER_URL = partner_fixtures()["east"].url
@@ -540,3 +541,34 @@ async def test_deprecated_caller_status_is_logged_as_a_migration_signal(tmp_path
     assert deprecated[0]["role"] == "caller"
     assert deprecated[0]["registration_id"] == _ID
     assert deprecated[0]["ans_name"] == _NAME
+
+
+async def test_refresh_retries_within_seconds_once_status_is_past_its_limit(monkeypatch):
+    # Review item 4: the log keeps serving a token already older than the limit.
+    now = 1_000_000.0
+    monkeypatch.setattr(ans_status, "time", SimpleNamespace(time=lambda: now))
+    evidence = SimpleNamespace(
+        issued_at=now - 50, expires_at=now + 3600, status=b"same", certificate=None, receipt=None
+    )
+    signer = SimpleNamespace(evidence=evidence, withdraw=lambda: None)
+
+    async def get(_path):
+        return b"token"
+
+    async def verify_snapshot(**_):
+        return evidence
+
+    log = SimpleNamespace(get=get, verify_snapshot=verify_snapshot)
+    identity = AnsIdentity(log=log, binding=None, profile=2, max_status_age=30)
+    sleeps = []
+
+    async def sleep(delay):
+        sleeps.append(delay)
+        if len(sleeps) > 10:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(ans_status.asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await identity._maintain(signer, "/status")  # noqa: SLF001 - the loop is the subject
+    assert max(sleeps) <= 5
+    assert sleeps[-1] > 0

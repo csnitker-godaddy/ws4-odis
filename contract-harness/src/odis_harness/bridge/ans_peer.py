@@ -14,7 +14,7 @@ import httpcore
 import httpx
 from cryptography import x509
 
-from odis_harness.bridge.ans import read_evidence
+from odis_harness.bridge.ans import check_status_age, read_evidence
 from odis_harness.bridge.ans_log import EVIDENCE_ERRORS, TrustedLog
 
 if TYPE_CHECKING:
@@ -31,6 +31,8 @@ Unpinned = Literal["badge", "evidence", "refuse"]
 _UNPINNED = frozenset({"badge", "evidence", "refuse"})
 _EVIDENCE_HEADERS = frozenset({"x-scitt-receipt", "x-ans-status-token"})
 _TXT = 16
+#: Seconds for the preflight, and again for the signed request and its reply.
+_TIMEOUT = 10.0
 _NXDOMAIN = 3
 _QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"')
 
@@ -49,14 +51,26 @@ async def doh_txt(
             follow_redirects=False,
         )
     answer = response.raise_for_status().json()
+    entries = answer.get("Answer", []) if isinstance(answer, dict) else None
+    if not isinstance(entries, list) or not all(
+        isinstance(entry, dict)
+        and isinstance(entry.get("name"), str)
+        and type(entry.get("type")) is int
+        and isinstance(entry.get("data"), str)
+        for entry in entries
+    ):
+        message = f"Malformed TXT answer for {name}"
+        raise ValueError(message)
     if answer.get("Status") == _NXDOMAIN:
         return ()
     if answer.get("Status") != 0:
         message = f"TXT lookup for {name} failed"
         raise ValueError(message)
+    asked = name.rstrip(".").lower()
     records = []
-    for entry in answer.get("Answer", []):
-        if entry.get("type") == _TXT and isinstance(entry.get("data"), str):
+    for entry in entries:
+        # A CNAME chain answers with other names; only the name asked for is the record.
+        if entry["type"] == _TXT and entry["name"].rstrip(".").lower() == asked:
             # One TXT record can arrive as several quoted character strings.
             parts = _QUOTED.findall(entry["data"])
             records.append("".join(parts) if parts else entry["data"])
@@ -101,6 +115,7 @@ class AnsPeer:
         ):
             message = "Expected a configured ANS registry and HTTPS destination"
             raise ValueError(message)
+        check_status_age(self.max_status_age)
         if self.unpinned not in _UNPINNED:
             message = "Expected unpinned partners to be badge, evidence or refuse"
             raise ValueError(message)
@@ -127,7 +142,8 @@ class AnsPeer:
         leaf = x509.load_der_x509_certificate(session.getpeercert(binary_form=True))
         headers = httpx.Headers(response.headers)
         # A partner that sends either header chose that path; a bad header never falls back.
-        # The reply must take the path HEAD took.
+        # A reply with no headers takes HEAD's path: the badge evidence if HEAD used it,
+        # otherwise a refusal. A reply with headers is verified from them either way.
         if _EVIDENCE_HEADERS & headers.keys() or (badge is None and not preflight):
             receipt, token = read_evidence(headers)
             log = TrustedLog.for_receipt(self.logs, receipt)
@@ -186,7 +202,8 @@ class AnsPeer:
             registration_id = str(UUID(segments[3]))
         except ValueError:
             return None
-        prefix = f"v{version.removeprefix('v')}." if version is not None else ""
+        # ANS-6 §4.2: the field selects the name with that exact version prefix.
+        prefix = f"{version}." if version is not None else ""
         return matches[0], registration_id, f"ans://{prefix}{host}"
 
     async def _named_by_badge(self, binding: AnsBinding, host: str) -> None:
@@ -247,25 +264,32 @@ class AnsPeer:
             scheme=b"https", host=url.raw_host, port=url.port, target=url.raw_path
         )
         try:
-            async with (
-                asyncio.timeout(10),
-                httpcore.AsyncHTTPConnection(
-                    target.origin, ssl_context=self.tls, network_backend=self.network
-                ) as connection,
-            ):
-                head = await connection.request("HEAD", target)
-                if not httpx.codes.is_success(head.status) or not connection.is_available():
-                    message = "Partner did not accept the ANS preflight"
-                    raise ValueError(message)
-                identity, badge = await self._verify(head, host, self.expected, preflight=True)
+            async with httpcore.AsyncHTTPConnection(
+                target.origin, ssl_context=self.tls, network_backend=self.network
+            ) as connection:
+                # Bound the exchange with the partner, not the caller's own work in between.
+                async with asyncio.timeout(_TIMEOUT):
+                    head = await connection.request("HEAD", target)
+                    if not httpx.codes.is_success(head.status) or not connection.is_available():
+                        message = "Partner did not accept the ANS preflight"
+                        raise ValueError(message)
+                    identity, badge = await self._verify(
+                        head, host, self.expected, preflight=True
+                    )
 
                 async def send(request: httpx.Request) -> httpx.Response:
                     if request.url != url or request.headers.get("host") != authority:
                         message = "Signed target differs from the authenticated destination"
                         raise ValueError(message)
-                    async with connection.stream(
-                        request.method, target, headers=request.headers.raw, content=request.content
-                    ) as reply:
+                    async with (
+                        asyncio.timeout(_TIMEOUT),
+                        connection.stream(
+                            request.method,
+                            target,
+                            headers=request.headers.raw,
+                            content=request.content,
+                        ) as reply,
+                    ):
                         await self._verify(reply, host, identity, badge)
                         return httpx.Response(
                             reply.status,

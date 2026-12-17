@@ -7,7 +7,7 @@ import base64
 import hashlib
 import json
 import time
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -29,10 +29,11 @@ from starlette.responses import Response
 from starlette.routing import Route
 from structlog.testing import capture_logs
 
-from odis_harness.bridge import ans_log
+from odis_harness.bridge import ans_log, ans_peer
 from odis_harness.bridge.ans import AnsSigner, evidence_headers, read_evidence
 from odis_harness.bridge.ans_log import TrustedLog
 from odis_harness.bridge.ans_peer import doh_txt
+from odis_harness.bridge.ans_status import AnsIdentity
 from odis_harness.cli.builders import RouterWiring, VendorClientContext, build_router_from_bundle
 from odis_harness.mcp_forwarder.identity import CallerIdentity
 from odis_harness.mcp_forwarder.router import McpRefusal
@@ -726,10 +727,25 @@ async def test_evidence_headers_present_never_fall_back_to_the_badge(site, probl
     ("answer", "expected"),
     [
         (
-            {"Status": 0, "Answer": [{"type": 16, "data": '"v=ans-badge1; " "url=https://t/"'}]},
+            {
+                "Status": 0,
+                "Answer": [
+                    {
+                        "name": "_ans-badge.agent.example.",
+                        "type": 16,
+                        "data": '"v=ans-badge1; " "url=https://t/"',
+                    }
+                ],
+            },
             ("v=ans-badge1; url=https://t/",),
         ),
-        ({"Status": 0, "Answer": [{"type": 5, "data": "alias.example."}]}, ()),
+        (
+            {
+                "Status": 0,
+                "Answer": [{"name": "_ans-badge.agent.example", "type": 5, "data": "alias."}],
+            },
+            (),
+        ),
         ({"Status": 3}, ()),
     ],
 )
@@ -1035,3 +1051,174 @@ def test_unpinned_partners_setting_defaults_to_badge(tmp_path):
         TrustConfig.load(tmp_path)
     with pytest.raises(ValueError, match="unpinned"):
         replace(TrustConfig.load().peer(PARTNER_URL, logs), unpinned="pin")
+
+
+async def test_audit_when_connection_exit_raises(site):
+    # Review item 1: a reply verified, then the connection's exit failed. The partner has
+    # the change, so the audit event must exist and say the request completed.
+    signer, caller_log = await issue_identity(_BINDING)
+    partner = Partner(_BINDING, caller_log, url=site.peer.url, headers=site.headers)
+    ctx = _context(site.peer.url)
+    real = site.peer
+
+    class Peer:
+        url = real.url
+        logs = real.logs
+
+        @asynccontextmanager
+        async def connect(self):
+            async with real.connect() as pair:
+                yield pair
+            # Stand-in for a close error or timeout at connection exit.
+            message = "Could not complete an authenticated ANS request"
+            raise ValueError(message)
+
+    adapter = JiraPresenter(ctx, _RECORD, signer, Peer())
+    async with serving_http(partner.app, port=httpx.URL(real.url).port, ssl_certfile=str(site.pem)):
+        with pytest.raises(VendorUnreachable):
+            await adapter.call_tool("update_issue", _ACTION, correlation_id=_CORRELATION)
+    [event] = _ans_events(ctx)
+    [(jti, request_id)] = partner.accepted.items()
+    assert event.extra["proof_jti"] == jti
+    assert event.extra["completed"] is True
+    assert event.extra["partner_request_id"] == request_id
+
+
+async def test_failed_signing_leaves_no_signed_request_event(site, monkeypatch):
+    signer, caller_log = await issue_identity(_BINDING)
+    partner = Partner(_BINDING, caller_log, url=site.peer.url, headers=site.headers)
+    ctx = _context(site.peer.url)
+
+    def refuse(_request):
+        message = "ANS evidence is outside its validity window"
+        raise ValueError(message)
+
+    monkeypatch.setattr(signer, "sign", refuse)
+    adapter = JiraPresenter(ctx, _RECORD, signer, site.peer)
+    port = httpx.URL(site.peer.url).port
+    async with serving_http(partner.app, port=port, ssl_certfile=str(site.pem)):
+        with pytest.raises(VendorUnreachable):
+            await adapter.call_tool("update_issue", _ACTION, correlation_id=_CORRELATION)
+    assert not _ans_events(ctx)
+    assert not partner.requests
+
+
+async def test_timeout_bounds_the_exchange_not_the_callers_own_work(site, monkeypatch):
+    monkeypatch.setattr(ans_peer, "_TIMEOUT", 0.2)
+    signer, caller_log = await issue_identity(_BINDING)
+    partner = Partner(_BINDING, caller_log, url=site.peer.url, headers=site.headers)
+    port = httpx.URL(site.peer.url).port
+    async with (
+        serving_http(partner.app, port=port, ssl_certfile=str(site.pem)),
+        site.peer.connect() as (_, send),
+    ):
+        await asyncio.sleep(0.4)
+        request = httpx.Request("POST", site.peer.url, json=_ACTION)
+        signer.sign(request)
+        response = await send(request)
+    assert response.is_success
+
+
+@pytest.mark.parametrize(
+    "values",
+    [[b"A" * 60000], [b"one", b"two"], [b"id\x1b[31mred"], [b"id\x07"], [b"A" * 129]],
+    ids=["huge", "two", "esc", "bel", "129"],
+)
+async def test_partner_request_id_is_kept_only_when_short_and_printable(site, values, capsys):
+    signer, caller_log = await issue_identity(_BINDING)
+    partner = Partner(_BINDING, caller_log, url=site.peer.url, headers=site.headers)
+    ctx = _context(site.peer.url)
+    adapter = JiraPresenter(ctx, _RECORD, signer, site.peer)
+    inner = partner.app
+
+    async def app(scope, receive, send):
+        async def wrapped(message):
+            if message["type"] == "http.response.start" and scope["method"] == "POST":
+                kept = [h for h in message["headers"] if h[0].lower() != b"x-request-id"]
+                message = {**message, "headers": kept + [(b"x-request-id", v) for v in values]}
+            await send(message)
+
+        await inner(scope, receive, wrapped)
+
+    async with serving_http(app, port=httpx.URL(site.peer.url).port, ssl_certfile=str(site.pem)):
+        result = await adapter.call_tool("update_issue", _ACTION, correlation_id=_CORRELATION)
+    assert not result.is_error
+    [event] = _ans_events(ctx)
+    assert event.extra["partner_request_id"] is None
+    assert list(adapter.calls.values()) == [(_CORRELATION, None)]
+    out = capsys.readouterr().out
+    assert "\x1b" not in out
+    assert "\x07" not in out
+    assert "AAAA" not in out
+
+
+async def test_partner_request_id_at_the_limit_is_kept(site):
+    signer, caller_log = await issue_identity(_BINDING)
+    partner = Partner(_BINDING, caller_log, url=site.peer.url, headers=site.headers)
+    ctx = _context(site.peer.url)
+    adapter = JiraPresenter(ctx, _RECORD, signer, site.peer)
+    port = httpx.URL(site.peer.url).port
+    async with serving_http(partner.app, port=port, ssl_certfile=str(site.pem)):
+        await adapter.call_tool("update_issue", _ACTION, correlation_id=_CORRELATION)
+    [event] = _ans_events(ctx)
+    assert event.extra["partner_request_id"] == next(iter(partner.accepted.values()))
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        [],
+        {"Status": 0, "Answer": ["text"]},
+        {"Status": 0, "Answer": [{"type": 16, "name": 5, "data": "x"}]},
+        {"Status": 0, "Answer": {"type": 16}},
+    ],
+    ids=["list-body", "string-entry", "non-string-name", "answer-object"],
+)
+async def test_malformed_doh_answer_is_a_refusal_not_an_internal_error(site, answer):
+    def transport():
+        return httpx.MockTransport(lambda _: httpx.Response(200, json=answer))
+
+    async def resolve(name):
+        return await doh_txt(name, transport=transport())
+
+    with pytest.raises(ValueError, match="TXT"):
+        await resolve("_ans-badge.agent.example")
+    result, _, partner = await _badge_call(site, replace(site.peer, resolve_txt=resolve))
+    assert result is None
+    assert not partner.requests
+
+
+async def test_default_resolver_ignores_answers_for_another_name():
+    answer = {
+        "Status": 0,
+        "Answer": [
+            {"type": 16, "name": "_ans-badge.other.example.", "data": '"v=ans-badge1; url=x"'},
+            {"type": 16, "name": "_ANS-badge.Agent.Example.", "data": '"v=ans-badge1; url=y"'},
+        ],
+    }
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=answer))
+    records = await doh_txt("_ans-badge.agent.example", transport=transport)
+    assert records == ("v=ans-badge1; url=y",)
+
+
+@pytest.mark.parametrize("version", ["version=v2.0.0", "version=1.0.0", "version=V1.0.0"])
+async def test_badge_record_with_another_version_does_not_name_the_partner(site, version):
+    # Review item 5: valid headers, unpinned; the record names this log and ID but another name.
+    _, resolve = _resolver(_BADGE.replace("version=v1.0.0", version))
+    result, adapter, partner = await _badge_call(
+        site, replace(site.peer, resolve_txt=resolve), headers=site.headers
+    )
+    assert result is None
+    assert not adapter.calls
+    assert not partner.requests
+
+
+@pytest.mark.parametrize("limit", [True, 0, 0.5, "30", 301, -1])
+async def test_library_types_validate_the_status_age_limit(site, limit):
+    signer, _ = await issue_identity(_BINDING)
+    with pytest.raises(ValueError, match="max_status_age"):
+        replace(site.peer, max_status_age=limit)
+    with pytest.raises(ValueError, match="max_status_age"):
+        replace(signer, max_status_age=limit)
+    with pytest.raises(ValueError, match="max_status_age"):
+        AnsIdentity(log=None, binding=_BINDING, profile=2, max_status_age=limit)

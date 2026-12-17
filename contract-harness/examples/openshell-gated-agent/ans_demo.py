@@ -51,6 +51,7 @@ if TYPE_CHECKING:
 _POLICY = Path(__file__).with_name("policy.yaml")
 _WORKLOAD_ISSUER = "https://fixture.example.test/"
 _MAX_PORT = 65535
+_MAX_REQUEST_ID = 128
 _TOOL = ToolDescriptor(
     name="update_issue",
     description="Update issue labels",
@@ -87,6 +88,15 @@ class DemoPolicy(PolicyEvaluator):
         else:
             print(f"[ODIS Router] Refused {request.verb} ({decision.reason_code})")
         return decision
+
+
+def _request_id(response: httpx.Response) -> str | None:
+    """The partner's request ID, only as one short printable value: it reaches audit and stdout."""
+    values = response.headers.get_list("X-Request-ID")
+    if len(values) != 1 or not 0 < len(values[0]) <= _MAX_REQUEST_ID:
+        return None
+    value = values[0]
+    return value if all(" " <= char <= "~" for char in value) else None
 
 
 @dataclass
@@ -165,6 +175,8 @@ class JiraPresenter:
                 content=[{"type": "text", "text": "Invalid label update"}], is_error=True
             )
         request = httpx.Request("POST", self.peer.url, json=action.model_dump())
+        signed: SignedRequest | None = None
+        response: httpx.Response | None = None
         try:
             async with self.peer.connect() as (identity, send):
                 print(
@@ -191,20 +203,25 @@ class JiraPresenter:
                 )
                 print(f"              DPoP jti={handle}")
                 print("              Attached X-SCITT-Receipt and X-ANS-Status-Token")
-                try:
-                    response = await send(request)
-                except BaseException:
-                    # Signed is not undone: the partner may have applied it, so record it.
-                    self._audit(signed)
-                    raise
+                # send() returns only a reply verified under the partner's identity.
+                response = await send(request)
         except ValueError as exc:
             print("[ODIS Bridge] Refused unauthenticated or incomplete partner exchange")
             message = "Could not present the authorized request"
             raise VendorUnreachable(message) from exc
-        request_id = response.headers.get("X-Request-ID")
-        self.calls[handle] = (correlation_id, request_id)
-        self._audit(replace(signed, partner_request_id=request_id, completed=True))
-        print(f"[partner → presenter] HTTP {response.status_code}  request ID={request_id}")
+        finally:
+            # Once signed, the partner may have applied it: one event, whatever happens next.
+            if signed is not None:
+                request_id = None if response is None else _request_id(response)
+                self.calls[signed.proof_jti] = (correlation_id, request_id)
+                self._audit(
+                    replace(
+                        signed, partner_request_id=request_id, completed=response is not None
+                    )
+                )
+        request_id = _request_id(response)
+        shown = "none usable" if request_id is None else request_id
+        print(f"[partner → presenter] HTTP {response.status_code}  request ID={shown}")
         return ToolResult(
             content=[{"type": "text", "text": response.text}], is_error=not response.is_success
         )
