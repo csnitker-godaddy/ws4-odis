@@ -68,7 +68,8 @@ def test_odis_extension_types() -> None:
                 "odis.mcp.forward",
                 "odis.mcp.forward_refused",
                 "odis.mcp.discovery_failed",
-        "odis.bridge.terminal_exchange",
+                "odis.bridge.terminal_exchange",
+                "odis.bridge.ans_signed_request",
             }
         )
         == ODIS_EXTENSION_TYPES

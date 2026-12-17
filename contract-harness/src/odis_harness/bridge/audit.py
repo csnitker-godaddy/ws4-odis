@@ -60,6 +60,7 @@ if TYPE_CHECKING:
     from datetime import datetime
 
     from odis_harness.audit.sink import AuditSink
+    from odis_harness.bridge.ans_registration import AnsBinding
     from odis_harness.bundle import Bundle
 
 
@@ -233,10 +234,50 @@ class ExchangeAuditAnchor:
         )
 
 
+@dataclass(frozen=True, kw_only=True, slots=True)
+class SignedRequest:
+    """Join a signed request to its decision, even when the response never arrives."""
+
+    correlation_id: str
+    caller: AnsBinding
+    proof: CredentialHandle
+    http_status: int | None
+    partner_request_id: str | None
+
+
+def audit_signed_request(
+    audit: AuditSink, bundle: Bundle, family_name: str, endpoint_id: str, request: SignedRequest
+) -> None:
+    """Record the proof fingerprint and HTTP outcome without storing request contents."""
+    resolved, source = _resolve_correlation(request.correlation_id)
+    audit.emit(
+        AuditEvent(
+            correlation_id=resolved,
+            event_id=str(uuid.uuid4()),
+            timestamp=now_iso(),
+            event_type="odis.bridge.ans_signed_request",
+            policy_digest=bundle.policy_digest,
+            bundle_id=bundle.bundle_id,
+            bundle_version=bundle.bundle_version,
+            trust_root_id=bundle.trust_root_id,
+            extra={
+                "correlation_source": source,
+                "target": {"family": family_name, "endpoint_id": endpoint_id},
+                "caller": request.caller.model_dump(mode="json"),
+                "proof": request.proof.fingerprint,
+                "partner_request_id": request.partner_request_id,
+                "http_status": request.http_status,
+            },
+        )
+    )
+
+
 __all__ = [
     "CorrelationSource",
     "CredentialHandle",
     "ExchangeAuditAnchor",
     "ExchangeTrigger",
+    "SignedRequest",
     "TerminalExchange",
+    "audit_signed_request",
 ]

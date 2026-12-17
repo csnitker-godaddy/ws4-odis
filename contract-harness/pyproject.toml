@@ -13,6 +13,7 @@ license-files = ["LICENSE"]
 authors = [{ name = "Matthew Gladney", email = "mgladney@nvidia.com" }]
 
 dependencies = [
+    "ans-sdk-python @ git+https://github.com/csnitker-godaddy/ans-sdk-python.git@c884d5303110ceedcd5225106f83b33bfef47e2b",
     "anyio>=4.13.0",
     "jsonschema>=4.23",
     "pyyaml>=6.0.2",
@@ -36,6 +37,8 @@ odis-harness = "odis_harness.cli:main"
 
 [dependency-groups]
 dev = [
+    "cbor2>=6.3,<7",
+    "rfc8785>=0.1.4",
     "pytest>=9.0.0",
     "pytest-asyncio>=0.24",
     "pytest-socket>=0.7",
@@ -47,6 +50,9 @@ dev = [
     "types-jsonschema>=4.23",
 ]
 
+[tool.hatch.metadata]
+allow-direct-references = true
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/odis_harness"]
 
@@ -54,6 +60,7 @@ packages = ["src/odis_harness"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["examples/openshell-gated-agent"]
 asyncio_mode = "auto"
 addopts = "--strict-markers --strict-config -ra --disable-socket"
 markers = [

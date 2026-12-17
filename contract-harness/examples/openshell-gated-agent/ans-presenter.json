@@ -1,0 +1,12 @@
+{
+  "registry": "local",
+  "registries": {
+    "local": {
+      "origin": "ans-demo",
+      "url": "http://127.0.0.1:18081"
+    }
+  },
+  "identity_certificate": "identity.pem",
+  "identity_key": "identity.key",
+  "method_b_profile": 1
+}

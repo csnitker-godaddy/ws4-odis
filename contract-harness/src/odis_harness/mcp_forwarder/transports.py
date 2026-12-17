@@ -133,7 +133,12 @@ def free_loopback_port() -> int:
 
 @contextlib.asynccontextmanager
 async def serving_http(
-    app: Starlette, *, host: str = "127.0.0.1", port: int, log_level: str = "error"
+    app: Starlette,
+    *,
+    host: str = "127.0.0.1",
+    port: int,
+    log_level: str = "error",
+    ssl_certfile: str | None = None,
 ) -> AsyncIterator[None]:
     """Serve `app` for the duration of the block, then shut it down.
 
@@ -147,7 +152,10 @@ async def serving_http(
     # `log_level` defaults to errors only, so a demo's output stays its own. Raise it to
     # "info" for an access log when diagnosing whether a request reached the app at all —
     # the difference between "the gate refused it" and "it never arrived".
-    server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level=log_level))
+    config = uvicorn.Config(
+        app, host=host, port=port, log_level=log_level, ssl_certfile=ssl_certfile
+    )
+    server = uvicorn.Server(config)
     task = asyncio.create_task(server.serve())
     try:
         for _ in range(_STARTUP_POLLS):

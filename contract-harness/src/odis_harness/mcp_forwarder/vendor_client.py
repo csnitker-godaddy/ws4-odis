@@ -26,6 +26,8 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from typing import Any
 
+    from odis_harness.mcp_forwarder.reason_codes import ReasonCode
+
 
 #: Header carrying the call's trace identifier to the Target MCP (ODIS-CC-01, and the
 #: CC-06 "SHOULD inject correlation identifiers into downstream requests" clause). Named
@@ -34,6 +36,14 @@ if TYPE_CHECKING:
 #: Not `traceparent` — W3C Trace Context would also require a span id, and fabricating one
 #: without a tracer corrupts the very trace graph it claims to join.
 TRACE_HEADER_NAME = "ODIS-Request-Trace-Id"
+
+
+class PresentationRefusedError(RuntimeError):
+    """The Bridge refused to present a request before contacting the vendor."""
+
+    def __init__(self, reason_code: ReasonCode) -> None:
+        super().__init__(reason_code)
+        self.reason_code = reason_code
 
 
 class VendorUnreachable(RuntimeError):  # noqa: N818 - domain term reads clearer without the Error suffix
@@ -101,7 +111,8 @@ class McpClient(Protocol):
         an in-process double need not thread it, and `None` means the call goes downstream
         untraced.
 
-        Raises `VendorUnreachable` on transport failure.
+        Raises `PresentationRefusedError` on a local refusal or `VendorUnreachable` on
+        transport failure.
         """
 
 
@@ -130,6 +141,7 @@ class SupportsSessionEstablish(Protocol):
 __all__ = [
     "TRACE_HEADER_NAME",
     "McpClient",
+    "PresentationRefusedError",
     "SupportsSessionEstablish",
     "ToolDescriptor",
     "ToolResult",

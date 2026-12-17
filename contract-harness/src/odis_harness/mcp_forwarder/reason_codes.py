@@ -20,6 +20,7 @@ class ReasonCode(StrEnum):
     #: The Authority Grant's `expires_at` has passed. It confers nothing, so every
     #: call is refused regardless of the tool or the policy.
     GRANT_EXPIRED = "grant_expired"
+    DELEGATION_INACTIVE = "delegation_inactive"
     #: The bundle governs this family but declares no policy for this tool, and the
     #: family is `strict`.
     UNPOLICED_TOOL = "unpoliced_tool"
@@ -36,6 +37,8 @@ class ReasonCode(StrEnum):
     #: The bundle declares the tool as policed, but no action-limit enforcer is
     #: registered for it. Fails closed rather than forwarding unchecked.
     UNENFORCEABLE_TOOL = "unenforceable_tool"
+    #: The Bridge could not produce a valid credential for the approved call.
+    PRESENTATION_FAILED = "presentation_failed"
     VENDOR_UNREACHABLE = "vendor_unreachable"
     #: The tool name carried no routable family prefix, or named an unknown family.
     UNROUTED_FAMILY = "unrouted_family"
