@@ -190,6 +190,16 @@ class JiraPresenter:
         )
 
 
+def presenter_factory(
+    record: AnsRegistration,
+    signer: AnsSigner,
+    peer: AnsPeer,
+    delegation_active: Callable[[Bundle], bool] | None = None,
+) -> Callable[[VendorClientContext], JiraPresenter]:
+    """Give the presenter the check the Router's wiring holds, so both read one source."""
+    return lambda ctx: JiraPresenter(ctx, record, signer, peer, delegation_active=delegation_active)
+
+
 def _workload() -> tuple[WorkloadJwtVerifier, str]:
     """A short-lived test bearer for this Router only, separate from Vault and ANS."""
     key = ec.generate_private_key(ec.SECP256R1())
@@ -296,7 +306,11 @@ async def main() -> int:
 
 
 async def _run(
-    record: AnsRegistration, signer: AnsSigner, caller_log: TrustedLog, site: PartnerSite
+    record: AnsRegistration,
+    signer: AnsSigner,
+    caller_log: TrustedLog,
+    site: PartnerSite,
+    delegation_active: Callable[[Bundle], bool] | None = None,
 ) -> int:
     print(f"[ODIS destination] {site.peer.url}")
     partner = Partner(
@@ -314,7 +328,8 @@ async def _run(
                 site.peer.url,
                 resolve_opa_binary(None),
                 build_audit(audit),
-                lambda ctx: JiraPresenter(ctx, record, signer, site.peer),
+                presenter_factory(record, signer, site.peer, delegation_active),
+                delegation_active=delegation_active,
             )
             router.policy_evaluator = DemoPolicy(
                 opa_binary=router.policy_evaluator.opa_binary, record=record

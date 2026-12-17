@@ -16,7 +16,7 @@ import httpx
 import jwt
 import pytest
 from ans_config import TrustConfig, registration
-from ans_demo import DemoPolicy, JiraPresenter
+from ans_demo import DemoPolicy, JiraPresenter, presenter_factory
 from ans_fixture import generate, issue_identity, partner_fixtures, partner_sites
 from ans_partner import PATH, Partner
 from cryptography import x509
@@ -29,7 +29,7 @@ from starlette.routing import Route
 from odis_harness.bridge.ans import AnsSigner, evidence_headers, read_evidence
 from odis_harness.bridge.ans_log import TrustedLog
 from odis_harness.bridge.ans_peer import doh_txt
-from odis_harness.cli.builders import VendorClientContext
+from odis_harness.cli.builders import RouterWiring, VendorClientContext, build_router_from_bundle
 from odis_harness.mcp_forwarder.identity import CallerIdentity
 from odis_harness.mcp_forwarder.router import McpRefusal
 from odis_harness.mcp_forwarder.transports import free_loopback_port, serving_http
@@ -747,3 +747,74 @@ async def test_default_resolver_refuses_a_failed_lookup():
     transport = httpx.MockTransport(lambda _: httpx.Response(200, json={"Status": 2}))
     with pytest.raises(ValueError, match="TXT"):
         await doh_txt("_ans-badge.agent.example", transport=transport)
+
+
+async def _delegated_router(site, check, audit):
+    """A Router and presenter built from one RouterWiring that shares one delegation check."""
+    signer, caller_log = await issue_identity(_BINDING)
+    ctx = _context(site.peer.url)
+    wiring = RouterWiring(
+        context_factory=factories.context_factory(),
+        vendor_client_factory=presenter_factory(_RECORD, signer, site.peer, check),
+        delegation_active=check,
+    )
+    router = await build_router_from_bundle(
+        bundle=ctx.bundle, opa_binary="", audit=audit, wiring=wiring
+    )
+    router.policy_evaluator = factories.AllowAllPolicyEvaluator()
+    partner = Partner(_BINDING, caller_log, url=site.peer.url, headers=site.headers)
+    return router, ctx, partner
+
+
+async def _forward(router, ctx):
+    return await router.forward(
+        ctx.family_name, ctx.family, "update_issue", _ACTION, caller=_CALLER
+    )
+
+
+async def test_router_refuses_a_withdrawn_delegation_before_the_presenter(site):
+    audit = factories.CapturingAuditSink()
+    router, ctx, partner = await _delegated_router(site, lambda _: False, audit)
+    async with serving_http(
+        partner.app, port=httpx.URL(site.peer.url).port, ssl_certfile=str(site.pem)
+    ):
+        with pytest.raises(McpRefusal) as refused:
+            await _forward(router, ctx)
+    assert refused.value.reason_code == "delegation_inactive"
+    assert audit.events[-1].reason_code == "delegation_inactive"
+    assert not router.vendor_clients[ctx.family_name].calls
+    assert not partner.requests
+
+
+async def test_delegation_withdrawn_after_the_router_check_is_refused_by_the_presenter(site):
+    audit = factories.CapturingAuditSink()
+    active = [True]
+    router, ctx, _ = await _delegated_router(site, lambda _: active[0], audit)
+    seen = []
+
+    async def withdraw(request):
+        seen.append(request.method)
+        active[0] = False
+        return Response(headers=site.headers)
+
+    app = Starlette(routes=[Route(PATH, withdraw, methods=["HEAD", "POST"])])
+    async with serving_http(app, port=httpx.URL(site.peer.url).port, ssl_certfile=str(site.pem)):
+        with pytest.raises(McpRefusal) as refused:
+            await _forward(router, ctx)
+    assert refused.value.reason_code == "vendor_unreachable"
+    assert seen == ["HEAD"]
+    assert not router.vendor_clients[ctx.family_name].calls
+
+
+async def test_without_a_delegation_check_the_router_and_presenter_sign_as_before(site):
+    audit = factories.CapturingAuditSink()
+    router, ctx, partner = await _delegated_router(site, None, audit)
+    async with serving_http(
+        partner.app, port=httpx.URL(site.peer.url).port, ssl_certfile=str(site.pem)
+    ):
+        result = await _forward(router, ctx)
+    assert not result.is_error
+    presenter = router.vendor_clients[ctx.family_name]
+    assert partner.accepted.keys() == presenter.calls.keys()
+    assert router.delegation_active is None
+    assert presenter.delegation_active is None
