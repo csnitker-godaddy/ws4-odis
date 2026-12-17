@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from pydantic import BaseModel, Field
 
 from odis_harness.bridge.ans_log import TrustedLog
-from odis_harness.bridge.ans_peer import AnsPeer
+from odis_harness.bridge.ans_peer import AnsPeer, Unpinned
 from odis_harness.bridge.ans_registration import AnsBinding, AnsRegistration
 from odis_harness.bridge.ans_status import AnsIdentity
 
@@ -54,6 +54,8 @@ class TrustConfig(BaseModel, extra="forbid"):
     pins: dict[str, AnsBinding] = Field(default_factory=dict)
     #: Seconds. The partner's status token gets the same bound as the caller's.
     max_status_age: int | None = Field(default=None, strict=True, ge=1, le=300)
+    #: For a URL with no pin: see `odis_harness.bridge.ans_peer.Unpinned`.
+    unpinned_partners: Unpinned = "badge"
 
     @classmethod
     def load(cls, directory: Path = _DEMO) -> TrustConfig:
@@ -90,6 +92,7 @@ class TrustConfig(BaseModel, extra="forbid"):
             logs=logs,
             expected=self.pins.get(str(httpx.URL(url))),
             max_status_age=self.max_status_age,
+            unpinned=self.unpinned_partners,
         )
 
 

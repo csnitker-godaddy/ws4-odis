@@ -7,7 +7,7 @@ import re
 import ssl
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 
 import httpcore
@@ -25,6 +25,10 @@ if TYPE_CHECKING:
     Send = Callable[[httpx.Request], Awaitable[httpx.Response]]
     ResolveTxt = Callable[[str], Awaitable[Sequence[str]]]
 
+#: With no pin: cross-check the host's `_ans-badge` record, accept any registration whose
+#: evidence matches the host, or never contact the destination.
+Unpinned = Literal["badge", "evidence", "refuse"]
+_UNPINNED = frozenset({"badge", "evidence", "refuse"})
 _EVIDENCE_HEADERS = frozenset({"x-scitt-receipt", "x-ans-status-token"})
 _TXT = 16
 _NXDOMAIN = 3
@@ -81,6 +85,8 @@ class AnsPeer:
     resolve_txt: ResolveTxt = doh_txt
     #: Oldest partner status token to accept, in seconds. None accepts it until it expires.
     max_status_age: int | None = None
+    #: What an unpinned destination must prove; see `Unpinned`.
+    unpinned: Unpinned = "badge"
 
     def __post_init__(self) -> None:
         url = httpx.URL(self.url)
@@ -95,6 +101,9 @@ class AnsPeer:
         ):
             message = "Expected a configured ANS registry and HTTPS destination"
             raise ValueError(message)
+        if self.unpinned not in _UNPINNED:
+            message = "Expected unpinned partners to be badge, evidence or refuse"
+            raise ValueError(message)
 
     async def _verify(
         self,
@@ -102,6 +111,8 @@ class AnsPeer:
         host: str,
         expected: AnsBinding | None,
         badge: _Badge | None = None,
+        *,
+        preflight: bool = False,
     ) -> tuple[AnsBinding, _Badge | None]:
         stream = response.extensions.get("network_stream")
         session = stream.get_extra_info("ssl_object") if stream else None
@@ -116,7 +127,8 @@ class AnsPeer:
         leaf = x509.load_der_x509_certificate(session.getpeercert(binary_form=True))
         headers = httpx.Headers(response.headers)
         # A partner that sends either header chose that path; a bad header never falls back.
-        if _EVIDENCE_HEADERS & headers.keys():
+        # The reply must take the path HEAD took.
+        if _EVIDENCE_HEADERS & headers.keys() or (badge is None and not preflight):
             receipt, token = read_evidence(headers)
             log = TrustedLog.for_receipt(self.logs, receipt)
             binding = await log.verify_server(
@@ -127,6 +139,8 @@ class AnsPeer:
                 host=host,
                 max_status_age=self.max_status_age,
             )
+            if expected is None and self.unpinned == "badge":
+                await self._named_by_badge(binding, host)
             return binding, None
         if badge is not None:
             # The same connection already authenticated by the badge: reuse its evidence.
@@ -175,6 +189,19 @@ class AnsPeer:
         prefix = f"v{version.removeprefix('v')}." if version is not None else ""
         return matches[0], registration_id, f"ans://{prefix}{host}"
 
+    async def _named_by_badge(self, binding: AnsBinding, host: str) -> None:
+        """Without a pin, the host's own `_ans-badge` record says which registration it is."""
+        for record in await self.resolve_txt(f"_ans-badge.{host}"):
+            located = self._locate(record, host)
+            if located is not None and located == (
+                self.logs[binding.registry],
+                str(binding.registration_id),
+                binding.ans_name.lower(),
+            ):
+                return
+        message = "Partner evidence is not the registration its _ans-badge record names"
+        raise ValueError(message)
+
     async def _from_badge(
         self, leaf: x509.Certificate, host: str, expected: AnsBinding | None
     ) -> tuple[AnsBinding, _Badge]:
@@ -210,6 +237,9 @@ class AnsPeer:
     @asynccontextmanager
     async def connect(self) -> AsyncIterator[tuple[AnsBinding, Send]]:
         """HEAD and the signed request must use one TLS connection, with no reconnect."""
+        if self.expected is None and self.unpinned == "refuse":
+            message = "No registration pin for this ANS destination"
+            raise ValueError(message)
         url = httpx.URL(self.url)
         host = url.raw_host.decode("ascii")
         authority = url.netloc.decode("ascii")
@@ -227,7 +257,7 @@ class AnsPeer:
                 if not httpx.codes.is_success(head.status) or not connection.is_available():
                     message = "Partner did not accept the ANS preflight"
                     raise ValueError(message)
-                identity, badge = await self._verify(head, host, self.expected)
+                identity, badge = await self._verify(head, host, self.expected, preflight=True)
 
                 async def send(request: httpx.Request) -> httpx.Response:
                     if request.url != url or request.headers.get("host") != authority:

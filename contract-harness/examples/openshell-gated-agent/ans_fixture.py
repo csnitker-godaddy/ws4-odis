@@ -43,7 +43,7 @@ from odis_harness.bridge.ans_log import (
 from odis_harness.bridge.ans_registration import AnsBinding  # noqa: TC001 - Pydantic field
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Awaitable, Callable, Iterable
     from contextlib import AsyncExitStack
 
     from odis_harness.bridge.ans_peer import AnsPeer
@@ -266,6 +266,26 @@ def partner_fixtures(directory: Path = Path(__file__).parent) -> dict[str, Partn
     )
 
 
+def badge_record(binding: AnsBinding, log_url: str) -> str:
+    """The `_ans-badge` TXT value a host publishes for its registration (ANS-6 §4.2)."""
+    labels = binding.ans_name.removeprefix("ans://").split(".")
+    version = ""
+    if labels[0].startswith("v") and labels[0][1:].isdigit() and len(labels) > 3:  # noqa: PLR2004
+        # "ans://v1.0.0.jira.example.test": the first three labels are the version.
+        version = f"version={'.'.join(labels[:3])}; "
+    url = httpx.URL(log_url).join(f"/v1/agents/{binding.registration_id}")
+    return f"v=ans-badge1; {version}url={url}"
+
+
+def fixture_dns(records: dict[str, list[str]]) -> Callable[[str], Awaitable[tuple[str, ...]]]:
+    """Answer `_ans-badge` lookups from the generated registrations, as transports answer logs."""
+
+    async def resolve(name: str) -> tuple[str, ...]:
+        return tuple(records.get(name.removeprefix("_ans-badge."), ()))
+
+    return resolve
+
+
 @dataclass(frozen=True)
 class PartnerSite:
     peer: AnsPeer
@@ -293,6 +313,11 @@ async def partner_sites(
             fixtures[alias] = generate(destination.binding, config.registries[alias].origin)
         transports = {alias: fixture.transport() for alias, fixture in fixtures.items()}
     logs = await config.open_logs(stack, base, transports=transports)
+    dns: dict[str, list[str]] = {}
+    for destination in partners.values():
+        alias = destination.binding.registry
+        record = badge_record(destination.binding, config.registries[alias].url)
+        dns.setdefault(httpx.URL(destination.url).host, []).append(record)
     pem_dir = directory or Path(stack.enter_context(tempfile.TemporaryDirectory()))
     sites = []
     for name in selected:
@@ -314,5 +339,6 @@ async def partner_sites(
             await log.get(f"{path}/receipt"), await log.get(f"{path}/status-token")
         )
         peer = config.peer(destination.url, logs)
-        sites.append(PartnerSite(replace(peer, tls=tls, network=Loopback()), headers, pem))
+        peer = replace(peer, tls=tls, network=Loopback(), resolve_txt=fixture_dns(dns))
+        sites.append(PartnerSite(peer, headers, pem))
     return sites

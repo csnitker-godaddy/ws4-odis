@@ -111,6 +111,21 @@ to [ans-trust.json](ans-trust.json). Each key is an exact canonical HTTPS URL.
 Its value specifies `registry`, `ans_name` and `registration_id`. A pin can
 restrict an authorized destination. It cannot add a trusted log or authorize a URL.
 
+For a URL with no pin, `unpinned_partners` in [ans-trust.json](ans-trust.json)
+says what the partner must prove. `badge` (the default) also reads the host's
+`_ans-badge` TXT record and accepts only a registration that record names, on
+the log it names. That refuses a registration for the host on a second trusted
+log and a superseded registration the host no longer publishes. `evidence`
+accepts any registration on a trusted log whose host and server certificate
+match, with no DNS lookup. `refuse` never contacts a URL that has no pin. A pin
+skips the DNS lookup in every setting. Neither `badge` nor `evidence` catches a
+host re-registered by a new owner, who controls its DNS as well: only a pin, or
+an expected registration carried in the Router's grant, does. Without DNSSEC
+the `_ans-badge` answer can be spoofed
+([ANS-6 §11.4](https://github.com/agentnameservice/ans-spec/blob/main/spec/ans-6-agent-authentication.md));
+the list of trusted logs bounds what a spoofed answer can name. The generated
+demonstration answers these lookups from its own fixtures.
+
 The partner proves its registration in one of two ways. If its `HEAD` response
 carries `X-SCITT-Receipt` or `X-ANS-Status-Token`, the Bridge uses those headers
 and nothing else, so a missing or invalid header is refused. If it carries

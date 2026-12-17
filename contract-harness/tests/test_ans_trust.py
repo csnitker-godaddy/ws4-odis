@@ -12,7 +12,7 @@ import cbor2
 import httpx
 import pytest
 from ans_config import Registry, TrustConfig
-from ans_fixture import Loopback, _sign1, generate, partner_fixtures
+from ans_fixture import Loopback, _sign1, badge_record, fixture_dns, generate, partner_fixtures
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
@@ -172,7 +172,10 @@ async def test_partner_trust_needs_no_partner_directory_or_registration_lookups(
 
         pem = tmp_path / "server.pem"
         app = Starlette(routes=[Route("/quote", serve_partner, methods=["HEAD"])])
-        peer = replace(peer, tls=fixture.partner_tls(pem), network=Loopback())
+        # The host's own DNS names its registration; the Bridge keeps no directory of it.
+        record = badge_record(binding, config.registries[issuer].url)
+        resolve = fixture_dns({host: [record]})
+        peer = replace(peer, tls=fixture.partner_tls(pem), network=Loopback(), resolve_txt=resolve)
         async with (
             serving_http(app, port=port, ssl_certfile=str(pem)),
             peer.connect() as (identity, _),

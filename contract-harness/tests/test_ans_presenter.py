@@ -708,7 +708,8 @@ async def test_evidence_headers_present_never_fall_back_to_the_badge(site, probl
         headers.pop("X-SCITT-Receipt")
     elif problem == "invalid":
         headers["X-ANS-Status-Token"] = "invalid"
-    peer = replace(site.peer, resolve_txt=resolve)
+    # `evidence` turns off Task 2d's cross-check, so any lookup here would be a fallback.
+    peer = replace(site.peer, resolve_txt=resolve, unpinned="evidence")
     result, adapter, partner = await _badge_call(site, peer, headers=headers)
     assert asked == []
     if problem == "valid":
@@ -944,3 +945,93 @@ async def test_unsigned_refusals_leave_no_signed_request_event(site):
     with pytest.raises(VendorUnreachable):
         await adapter.call_tool("update_issue", _ACTION, correlation_id=_CORRELATION)
     assert not _ans_events(ctx)
+
+
+_OTHER_ID = _BADGE.replace(str(_EAST.binding.registration_id), str(uuid4()))
+_OTHER_LOG = _BADGE.replace("tl.east", "tl.west")
+
+
+@pytest.mark.parametrize(
+    ("records", "accepted"),
+    [
+        ([_BADGE], True),
+        ([_OTHER_ID], False),
+        ([_OTHER_LOG], False),
+        ([_OTHER_ID, _BADGE], True),
+        ([_OTHER_LOG, _OTHER_ID], False),
+        ([], False),
+    ],
+    ids=["named", "other-registration", "other-log", "several-one-named", "several-none", "none"],
+)
+async def test_unpinned_partner_must_be_the_registration_its_badge_record_names(
+    site, records, accepted
+):
+    # Threat rows A1, C1, E1: the partner's headers carry valid evidence in every case.
+    asked, resolve = _resolver(*records)
+    peer = replace(site.peer, resolve_txt=resolve)
+    assert peer.expected is None
+    assert peer.unpinned == "badge"
+    result, adapter, partner = await _badge_call(site, peer, headers=site.headers)
+    assert asked == ["_ans-badge.jira.east.example.test"]
+    if accepted:
+        assert result is not None
+        assert not result.is_error
+        assert partner.accepted.keys() == adapter.calls.keys()
+    else:
+        assert result is None
+        assert not adapter.calls
+        assert not partner.requests
+
+
+@pytest.mark.parametrize("unpinned", ["badge", "evidence", "refuse"])
+async def test_pinned_partner_is_checked_as_before_without_a_dns_lookup(site, unpinned):
+    asked, resolve = _resolver()
+    peer = replace(site.peer, expected=_EAST.binding, resolve_txt=resolve, unpinned=unpinned)
+    result, adapter, partner = await _badge_call(site, peer, headers=site.headers)
+    assert asked == []
+    assert result is not None
+    assert not result.is_error
+    assert partner.accepted.keys() == adapter.calls.keys()
+
+
+async def test_evidence_setting_keeps_accepting_any_registration_for_the_host(site):
+    asked, resolve = _resolver(_OTHER_ID)
+    peer = replace(site.peer, resolve_txt=resolve, unpinned="evidence")
+    result, _, _ = await _badge_call(site, peer, headers=site.headers)
+    assert asked == []
+    assert result is not None
+    assert not result.is_error
+
+
+async def test_refuse_setting_never_contacts_an_unpinned_destination(site):
+    asked, resolve = _resolver(_BADGE)
+    peer = replace(site.peer, resolve_txt=resolve, unpinned="refuse")
+    seen = []
+
+    async def record(request):
+        seen.append(request.method)
+        return Response(headers=site.headers)
+
+    signer, _ = await issue_identity(_BINDING)
+    adapter = JiraPresenter(_context(peer.url), _RECORD, signer, peer)
+    app = Starlette(routes=[Route(PATH, record, methods=["HEAD", "POST"])])
+    async with serving_http(app, port=httpx.URL(peer.url).port, ssl_certfile=str(site.pem)):
+        with pytest.raises(VendorUnreachable):
+            await adapter.call_tool("update_issue", _ACTION, correlation_id="local")
+    assert seen == []
+    assert asked == []
+    assert not adapter.calls
+
+
+def test_unpinned_partners_setting_defaults_to_badge(tmp_path):
+    logs = {"east-log": object()}
+    assert TrustConfig.load().peer(PARTNER_URL, logs).unpinned == "badge"
+    config = TrustConfig.load().model_dump(mode="json")
+    for value, expected in (("evidence", "evidence"), ("refuse", "refuse")):
+        (tmp_path / "ans-trust.json").write_text(json.dumps({**config, "unpinned_partners": value}))
+        assert TrustConfig.load(tmp_path).peer(PARTNER_URL, logs).unpinned == expected
+    (tmp_path / "ans-trust.json").write_text(json.dumps({**config, "unpinned_partners": "pin"}))
+    with pytest.raises(ValueError, match="unpinned_partners"):
+        TrustConfig.load(tmp_path)
+    with pytest.raises(ValueError, match="unpinned"):
+        replace(TrustConfig.load().peer(PARTNER_URL, logs), unpinned="pin")
