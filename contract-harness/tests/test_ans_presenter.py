@@ -6,9 +6,11 @@ import asyncio
 import base64
 import hashlib
 import json
+import time
 from contextlib import AsyncExitStack
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from uuid import uuid4
 
 import ans_fixture
@@ -25,7 +27,9 @@ from openshell_demo import SUBJECT
 from starlette.applications import Starlette
 from starlette.responses import Response
 from starlette.routing import Route
+from structlog.testing import capture_logs
 
+from odis_harness.bridge import ans_log
 from odis_harness.bridge.ans import AnsSigner, evidence_headers, read_evidence
 from odis_harness.bridge.ans_log import TrustedLog
 from odis_harness.bridge.ans_peer import doh_txt
@@ -818,3 +822,125 @@ async def test_without_a_delegation_check_the_router_and_presenter_sign_as_befor
     assert partner.accepted.keys() == presenter.calls.keys()
     assert router.delegation_active is None
     assert presenter.delegation_active is None
+
+
+@pytest.mark.parametrize(("limit", "accepted"), [(60, False), (180, True), (None, True)])
+async def test_partner_status_older_than_the_declared_limit_is_refused(
+    site, monkeypatch, limit, accepted
+):
+    # Threat row H2: the partner's own status token gets the same age limit as the caller's.
+    later = time.time() + 120
+    clock = SimpleNamespace(time=lambda: later, monotonic=time.monotonic)
+    monkeypatch.setattr(ans_log, "time", clock)
+    peer = replace(site.peer, max_status_age=limit)
+    result, adapter, partner = await _badge_call(site, peer, headers=site.headers)
+    if accepted:
+        assert result is not None
+        assert not result.is_error
+    else:
+        assert result is None
+        assert not adapter.calls
+        assert not partner.requests
+
+
+def test_trust_config_bounds_the_partner_status_age(tmp_path):
+    logs = {"east-log": object()}
+    assert TrustConfig.load().peer(PARTNER_URL, logs).max_status_age == 240
+    for limit in (0, 301, True):
+        config = TrustConfig.load().model_dump(mode="json")
+        (tmp_path / "ans-trust.json").write_text(json.dumps({**config, "max_status_age": limit}))
+        with pytest.raises(ValueError, match="max_status_age"):
+            TrustConfig.load(tmp_path)
+
+
+async def test_deprecated_partner_is_accepted_and_logged_as_a_migration_signal(
+    site, monkeypatch, tmp_path
+):
+    leaf = x509.load_pem_x509_certificate(site.pem.read_bytes())
+    other = _EAST.binding.model_copy(update={"registry": "west-log", "registration_id": uuid4()})
+    registry = TrustConfig.load().registries[other.registry]
+    with monkeypatch.context() as patch:
+        patch.setattr(ans_fixture, "_certificate", lambda _: (None, leaf))
+        fixture = generate(other, registry.origin, status="DEPRECATED")
+    path = f"/v1/agents/{other.registration_id}"
+    async with registry.open(other.registry, tmp_path, transport=fixture.transport()) as west:
+        with capture_logs() as logs:
+            verified = await west.verify_server(
+                certificate=leaf,
+                receipt=fixture.responses[f"{path}/receipt"],
+                token=fixture.responses[f"{path}/status-token"],
+                host=httpx.URL(site.peer.url).host,
+            )
+    assert verified == other
+    [entry] = [entry for entry in logs if entry["event"] == "ans.status.deprecated"]
+    assert entry["role"] == "partner"
+    assert entry["registration_id"] == str(other.registration_id)
+    assert entry["ans_name"] == other.ans_name
+    assert entry["registry"] == "west-log"
+
+
+_CORRELATION = "11111111-2222-4333-8444-555555555555"
+
+
+def _ans_events(ctx):
+    return [e for e in ctx.audit.events if e.event_type == "odis.bridge.ans_signed_request"]
+
+
+async def test_each_signed_request_leaves_one_durable_audit_event(site):
+    # Threat rows F2 and G4: the Router's correlation ID, the proof and the partner's
+    # request ID are joined in the Router's audit trail, not only in memory.
+    signer, caller_log = await issue_identity(_BINDING)
+    partner = Partner(_BINDING, caller_log, url=site.peer.url, headers=site.headers)
+    ctx = _context(site.peer.url)
+    adapter = JiraPresenter(ctx, _RECORD, signer, site.peer)
+    port = httpx.URL(site.peer.url).port
+    async with serving_http(partner.app, port=port, ssl_certfile=str(site.pem)):
+        result = await adapter.call_tool("update_issue", _ACTION, correlation_id=_CORRELATION)
+    assert not result.is_error
+    [event] = _ans_events(ctx)
+    [(jti, request_id)] = partner.accepted.items()
+    assert event.correlation_id == _CORRELATION
+    assert event.bundle_id == ctx.bundle.bundle_id
+    assert event.extra["proof_jti"] == jti
+    assert event.extra["partner_request_id"] == request_id
+    assert event.extra["completed"] is True
+    assert event.extra["partner"] == {
+        "registry": _EAST.binding.registry,
+        "ans_name": _EAST.binding.ans_name,
+        "registration_id": str(_EAST.binding.registration_id),
+    }
+    assert event.extra["target"] == {
+        "family": ctx.family_name,
+        "endpoint_id": ctx.family.vendor_mcp.endpoint_id,
+    }
+
+
+async def test_a_signed_request_whose_reply_fails_is_still_audited(site):
+    signer, _ = await issue_identity(_BINDING)
+    ctx = _context(site.peer.url)
+    adapter = JiraPresenter(ctx, _RECORD, signer, site.peer)
+
+    async def reply(request):
+        if request.method == "POST":
+            return Response("unverified", headers={"X-Request-ID": "untrusted"})
+        return Response(headers=site.headers)
+
+    app = Starlette(routes=[Route(PATH, reply, methods=["HEAD", "POST"])])
+    async with serving_http(app, port=httpx.URL(site.peer.url).port, ssl_certfile=str(site.pem)):
+        with pytest.raises(VendorUnreachable):
+            await adapter.call_tool("update_issue", _ACTION, correlation_id=_CORRELATION)
+    [event] = _ans_events(ctx)
+    [jti] = adapter.calls
+    assert event.correlation_id == _CORRELATION
+    assert event.extra["proof_jti"] == jti
+    assert event.extra["partner_request_id"] is None
+    assert event.extra["completed"] is False
+
+
+async def test_unsigned_refusals_leave_no_signed_request_event(site):
+    signer, _ = await issue_identity(_BINDING)
+    ctx = _context(site.peer.url)
+    adapter = JiraPresenter(ctx, _RECORD, signer, site.peer, delegation_active=lambda _: False)
+    with pytest.raises(VendorUnreachable):
+        await adapter.call_tool("update_issue", _ACTION, correlation_id=_CORRELATION)
+    assert not _ans_events(ctx)

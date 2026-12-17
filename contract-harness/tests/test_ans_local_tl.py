@@ -26,6 +26,7 @@ from cryptography.hazmat.primitives.serialization import (
     PrivateFormat,
     PublicFormat,
 )
+from structlog.testing import capture_logs
 
 from odis_harness.bridge import ans
 from odis_harness.bridge.ans_log import STATUS_TYPE, inclusion_root
@@ -517,3 +518,25 @@ def test_declared_status_age_must_fit_the_odis_revocation_bound(limit):
         PresenterConfig.model_validate(
             {**json.loads((_DEMO / "ans-presenter.json").read_text()), "max_status_age": limit}
         )
+
+
+def test_shipped_presenter_config_bounds_the_caller_status_age():
+    # Threat row H1: the shipped demonstration stops signing 240 s after the last status.
+    config = PresenterConfig.model_validate_json((_DEMO / "ans-presenter.json").read_bytes())
+    assert config.max_status_age == 240
+
+
+async def test_deprecated_caller_status_is_logged_as_a_migration_signal(tmp_path, monkeypatch):
+    # ANS-6 section 8.1: DEPRECATED is usable but carries a migration signal.
+    responses, _, _ = _registration(
+        tmp_path, x509.UniformResourceIdentifier(_NAME), status="DEPRECATED"
+    )
+    _serve(monkeypatch, responses)
+    with capture_logs() as logs:
+        async with local_identity(tmp_path) as (_, signer, _):
+            signer.sign(httpx.Request("POST", PARTNER_URL))
+    deprecated = [entry for entry in logs if entry["event"] == "ans.status.deprecated"]
+    assert deprecated
+    assert deprecated[0]["role"] == "caller"
+    assert deprecated[0]["registration_id"] == _ID
+    assert deprecated[0]["ans_name"] == _NAME

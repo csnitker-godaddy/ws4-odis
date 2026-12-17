@@ -8,7 +8,7 @@ import io
 import json
 import time
 from contextlib import AsyncExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -24,6 +24,7 @@ from pydantic import ValidationError
 
 from odis_harness.bridge.ans import METHOD_B_V1, METHOD_B_V2
 from odis_harness.bridge.ans_log import EVIDENCE_ERRORS
+from odis_harness.bridge.audit import SignedRequest, audit_signed_request
 from odis_harness.cli.builders import build_audit, resolve_opa_binary
 from odis_harness.mcp_forwarder.identity import VERIFIED_AGENT_TYPE
 from odis_harness.mcp_forwarder.inbound_auth import WorkloadJwtVerifier
@@ -135,6 +136,12 @@ class JiraPresenter:
             message = "Grant does not permit the configured Jira tool and destination"
             raise ValueError(message)
 
+    def _audit(self, signed: SignedRequest) -> None:
+        ctx = self.context
+        audit_signed_request(
+            ctx.audit, ctx.bundle, ctx.family_name, ctx.family.vendor_mcp.endpoint_id, signed
+        )
+
     async def list_tools(self) -> list[ToolDescriptor]:
         return [_TOOL]
 
@@ -171,19 +178,32 @@ class JiraPresenter:
                 self._delegated()
                 handle = self.signer.sign(request)
                 self.calls[handle] = (correlation_id, None)
+                signed = SignedRequest(
+                    correlation_id=correlation_id,
+                    proof_jti=handle,
+                    partner=identity,
+                    partner_request_id=None,
+                    completed=False,
+                )
                 print(
                     f"[ODIS Bridge] Signed {request.method} {request.url} "
                     f"with ANS Method B v{self.signer.profile}"
                 )
                 print(f"              DPoP jti={handle}")
                 print("              Attached X-SCITT-Receipt and X-ANS-Status-Token")
-                response = await send(request)
+                try:
+                    response = await send(request)
+                except BaseException:
+                    # Signed is not undone: the partner may have applied it, so record it.
+                    self._audit(signed)
+                    raise
         except ValueError as exc:
             print("[ODIS Bridge] Refused unauthenticated or incomplete partner exchange")
             message = "Could not present the authorized request"
             raise VendorUnreachable(message) from exc
         request_id = response.headers.get("X-Request-ID")
         self.calls[handle] = (correlation_id, request_id)
+        self._audit(replace(signed, partner_request_id=request_id, completed=True))
         print(f"[partner → presenter] HTTP {response.status_code}  request ID={request_id}")
         return ToolResult(
             content=[{"type": "text", "text": response.text}], is_error=not response.is_success

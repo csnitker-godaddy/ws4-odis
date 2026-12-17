@@ -137,7 +137,7 @@ def _fingerprint(leaf: x509.Certificate) -> str:
     return "SHA256:" + leaf.fingerprint(hashes.SHA256()).hex()
 
 
-def generate(binding: AnsBinding, origin: str = _LOG) -> Fixture:
+def generate(binding: AnsBinding, origin: str = _LOG, status: str = "ACTIVE") -> Fixture:
     host = binding.ans_name.removeprefix("ans://v1.0.0.")
     key, leaf = _certificate(x509.DNSName(host))
     server_key, server = _certificate(x509.DNSName(host))
@@ -184,7 +184,7 @@ def generate(binding: AnsBinding, origin: str = _LOG) -> Fixture:
     envelope = {
         "payload": payload,
         "schemaVersion": "V3",
-        "status": "ACTIVE",
+        "status": status,
         "signature": _detached(payload, log, kid=origin),
     }
     payload_bytes = _json(envelope)
@@ -193,7 +193,7 @@ def generate(binding: AnsBinding, origin: str = _LOG) -> Fixture:
     )
     status = {
         1: str(binding.registration_id),
-        2: "ACTIVE",
+        2: status,
         3: iat,
         4: expiry,
         5: binding.ans_name,

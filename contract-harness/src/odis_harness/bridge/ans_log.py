@@ -386,9 +386,18 @@ class TrustedLog:
         ):
             message = "ANS registration, eligible status, host or certificate mismatch"
             raise ValueError(message)
+        if status[2] == "DEPRECATED":
+            # ANS-6 §8.1: still valid for connections, but its owner asks callers to move.
+            _LOG.warning(
+                "ans.status.deprecated",
+                role="caller" if server_host is None else "partner",
+                registry=self.registry,
+                registration_id=str(binding.registration_id),
+                ans_name=binding.ans_name,
+            )
         return evidence, host
 
-    async def verify_server(
+    async def verify_server(  # noqa: PLR0913 - all kw-only; each is one verified input
         self,
         *,
         binding: AnsBinding | None = None,
@@ -396,6 +405,7 @@ class TrustedLog:
         token: bytes,
         certificate: x509.Certificate,
         host: str,
+        max_status_age: int | None = None,
     ) -> AnsBinding:
         """Bind the peer evidence to the TLS-verified leaf and intended DNS name."""
         if not host:
@@ -404,6 +414,10 @@ class TrustedLog:
         evidence, _ = await self._verify_binding(
             binding=binding, receipt=receipt, token=token, certificate=certificate, server_host=host
         )
+        # The partner supplies its own token, so its age is the caller's to bound.
+        if max_status_age is not None and time.time() - evidence.issued_at > max_status_age:
+            message = "ANS partner status is older than the declared limit"
+            raise ValueError(message)
         return evidence.binding
 
     async def verify_snapshot(

@@ -8,5 +8,6 @@
   },
   "identity_certificate": "identity.pem",
   "identity_key": "identity.key",
-  "method_b_profile": 1
+  "method_b_profile": 1,
+  "max_status_age": 240
 }

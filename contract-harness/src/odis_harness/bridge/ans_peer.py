@@ -79,6 +79,8 @@ class AnsPeer:
     network: httpcore.AsyncNetworkBackend | None = None
     #: TXT lookup for the badge fallback, used only when a partner sends no evidence headers.
     resolve_txt: ResolveTxt = doh_txt
+    #: Oldest partner status token to accept, in seconds. None accepts it until it expires.
+    max_status_age: int | None = None
 
     def __post_init__(self) -> None:
         url = httpx.URL(self.url)
@@ -118,7 +120,12 @@ class AnsPeer:
             receipt, token = read_evidence(headers)
             log = TrustedLog.for_receipt(self.logs, receipt)
             binding = await log.verify_server(
-                binding=expected, certificate=leaf, receipt=receipt, token=token, host=host
+                binding=expected,
+                certificate=leaf,
+                receipt=receipt,
+                token=token,
+                host=host,
+                max_status_age=self.max_status_age,
             )
             return binding, None
         if badge is not None:
@@ -129,6 +136,7 @@ class AnsPeer:
                 receipt=badge.receipt,
                 token=badge.token,
                 host=host,
+                max_status_age=self.max_status_age,
             )
             return binding, badge
         return await self._from_badge(leaf, host, expected)
@@ -190,6 +198,7 @@ class AnsPeer:
                     receipt=badge.receipt,
                     token=badge.token,
                     host=host,
+                    max_status_age=self.max_status_age,
                 )
             except (*EVIDENCE_ERRORS, httpx.HTTPError):
                 continue

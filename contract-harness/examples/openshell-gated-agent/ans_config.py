@@ -52,6 +52,8 @@ class Registry(BaseModel, extra="forbid"):
 class TrustConfig(BaseModel, extra="forbid"):
     registries: dict[str, Registry] = Field(min_length=1)
     pins: dict[str, AnsBinding] = Field(default_factory=dict)
+    #: Seconds. The partner's status token gets the same bound as the caller's.
+    max_status_age: int | None = Field(default=None, strict=True, ge=1, le=300)
 
     @classmethod
     def load(cls, directory: Path = _DEMO) -> TrustConfig:
@@ -83,7 +85,12 @@ class TrustConfig(BaseModel, extra="forbid"):
         return logs
 
     def peer(self, url: str, logs: Mapping[str, TrustedLog]) -> AnsPeer:
-        return AnsPeer(url=url, logs=logs, expected=self.pins.get(str(httpx.URL(url))))
+        return AnsPeer(
+            url=url,
+            logs=logs,
+            expected=self.pins.get(str(httpx.URL(url))),
+            max_status_age=self.max_status_age,
+        )
 
 
 class PresenterConfig(BaseModel, extra="forbid"):

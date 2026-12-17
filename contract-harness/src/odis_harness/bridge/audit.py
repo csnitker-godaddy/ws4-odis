@@ -60,6 +60,7 @@ if TYPE_CHECKING:
     from datetime import datetime
 
     from odis_harness.audit.sink import AuditSink
+    from odis_harness.bridge.ans_registration import AnsBinding
     from odis_harness.bundle import Bundle
 
 
@@ -240,3 +241,49 @@ __all__ = [
     "ExchangeTrigger",
     "TerminalExchange",
 ]
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class SignedRequest:
+    """One ANS-signed request: what joins a Router decision to what the partner received.
+
+    Recorded once per signature, whether or not the reply verified, because after signing
+    the partner may already have applied the change.
+    """
+
+    correlation_id: str | None
+    proof_jti: str
+    partner: AnsBinding
+    partner_request_id: str | None
+    completed: bool
+
+
+def audit_signed_request(
+    audit: AuditSink, bundle: Bundle, family_name: str, endpoint_id: str, request: SignedRequest
+) -> None:
+    """Emit `odis.bridge.ans_signed_request`. Like the terminal exchange, no `resource_family`."""
+    resolved, source = _resolve_correlation(request.correlation_id)
+    audit.emit(
+        AuditEvent(
+            correlation_id=resolved,
+            event_id=str(uuid.uuid4()),
+            timestamp=now_iso(),
+            event_type="odis.bridge.ans_signed_request",
+            policy_digest=bundle.policy_digest,
+            bundle_id=bundle.bundle_id,
+            bundle_version=bundle.bundle_version,
+            trust_root_id=bundle.trust_root_id,
+            extra={
+                "correlation_source": source,
+                "target": {"family": family_name, "endpoint_id": endpoint_id},
+                "partner": {
+                    "registry": request.partner.registry,
+                    "ans_name": request.partner.ans_name,
+                    "registration_id": str(request.partner.registration_id),
+                },
+                "proof_jti": request.proof_jti,
+                "partner_request_id": request.partner_request_id,
+                "completed": request.completed,
+            },
+        )
+    )

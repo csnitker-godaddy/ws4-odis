@@ -8,5 +8,6 @@
       "origin": "tl.west.example.test",
       "url": "https://tl.west.example.test"
     }
-  }
+  },
+  "max_status_age": 240
 }
