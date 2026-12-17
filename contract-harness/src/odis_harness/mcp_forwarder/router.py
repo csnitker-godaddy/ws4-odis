@@ -29,7 +29,7 @@ from odis_harness.mcp_forwarder.audit import ForwardMode, audit_forward, audit_r
 from odis_harness.mcp_forwarder.identity import CallerIdentity
 from odis_harness.mcp_forwarder.policy import Decision
 from odis_harness.mcp_forwarder.reason_codes import ReasonCode
-from odis_harness.mcp_forwarder.vendor_client import VendorUnreachable
+from odis_harness.mcp_forwarder.vendor_client import PresentationRefusedError, VendorUnreachable
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -274,6 +274,8 @@ class Router:
             return await self.vendor_clients[family_name].call_tool(
                 tool, arguments, correlation_id=runtime_context.correlation_id
             )
+        except PresentationRefusedError as exc:
+            self._refuse(runtime_context, family_name, tool, exc.reason_code)
         except VendorUnreachable:
             self._refuse(runtime_context, family_name, tool, ReasonCode.VENDOR_UNREACHABLE)
 

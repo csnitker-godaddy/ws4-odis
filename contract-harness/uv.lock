@@ -21,6 +21,20 @@ wheels = [
 ]
 
 [[package]]
+name = "ans-sdk-python"
+version = "0.1.0.dev0"
+source = { git = "https://github.com/csnitker-godaddy/ans-sdk-python.git?rev=c884d5303110ceedcd5225106f83b33bfef47e2b#c884d5303110ceedcd5225106f83b33bfef47e2b" }
+dependencies = [
+    { name = "cbor2" },
+    { name = "cryptography" },
+    { name = "dnspython" },
+    { name = "h11" },
+    { name = "httpx" },
+    { name = "pydantic" },
+    { name = "rfc8785" },
+]
+
+[[package]]
 name = "anyio"
 version = "4.13.0"
 source = { registry = "https://pypi.org/simple" }
@@ -395,6 +409,15 @@ wheels = [
 ]
 
 [[package]]
+name = "dnspython"
+version = "2.9.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/76/49/900383b471c645a3c397f47b3211d1fcecb3a540c98f683494cdf86b33de/dnspython-2.9.2.tar.gz", hash = "sha256:8d4d39a513e649d634004ce4d39ade2352efcea472a0247535a5c2d18a9d7ba9", size = 455484, upload-time = "2026-11-03T23:56:53.601Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1e/0c/5346358b3a20275d256978c35203ddc2c8617f78c1b23795b79ba22ced6d/dnspython-2.9.2-py3-none-any.whl", hash = "sha256:af15f7d385a6ae2fb35a796fde2138004c8c42c7389090e2addc83e3b3340fd8", size = 360455, upload-time = "2026-11-03T23:56:52.088Z" },
+]
+
+[[package]]
 name = "h11"
 version = "0.16.0"
 source = { registry = "https://pypi.org/simple" }
@@ -681,10 +704,9 @@ name = "odis-contract-harness"
 version = "0.0.0"
 source = { editable = "." }
 dependencies = [
+    { name = "ans-sdk-python" },
     { name = "anyio" },
-    { name = "cbor2" },
     { name = "cryptography" },
-    { name = "httpcore" },
     { name = "httpx" },
     { name = "jsonschema" },
     { name = "mcp" },
@@ -699,12 +721,14 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "cbor2" },
     { name = "hypothesis" },
     { name = "mypy" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-cov" },
     { name = "pytest-socket" },
+    { name = "rfc8785" },
     { name = "ruff" },
     { name = "types-jsonschema" },
     { name = "types-pyyaml" },
@@ -712,10 +736,9 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "ans-sdk-python", git = "https://github.com/csnitker-godaddy/ans-sdk-python.git?rev=c884d5303110ceedcd5225106f83b33bfef47e2b" },
     { name = "anyio", specifier = ">=4.13.0" },
-    { name = "cbor2", specifier = ">=6.3,<7" },
     { name = "cryptography", specifier = ">=48.0.0" },
-    { name = "httpcore", specifier = ">=1.0.9,<2" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "jsonschema", specifier = ">=4.23" },
     { name = "mcp", specifier = ">=1.27.1,<2" },
@@ -730,12 +753,14 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "cbor2", specifier = ">=6.3,<7" },
     { name = "hypothesis", specifier = ">=6.115" },
     { name = "mypy", specifier = ">=1.19.0" },
     { name = "pytest", specifier = ">=9.0.0" },
     { name = "pytest-asyncio", specifier = ">=0.24" },
     { name = "pytest-cov", specifier = ">=6.0" },
     { name = "pytest-socket", specifier = ">=0.7" },
+    { name = "rfc8785", specifier = ">=0.1.4" },
     { name = "ruff", specifier = ">=0.15.0" },
     { name = "types-jsonschema", specifier = ">=4.23" },
     { name = "types-pyyaml", specifier = ">=6.0" },
@@ -1090,6 +1115,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/22/f5/df4e9027acead3ecc63e50fe1e36aca1523e1719559c499951bb4b53188f/referencing-0.37.0.tar.gz", hash = "sha256:44aefc3142c5b842538163acb373e24cce6632bd54bdb01b21ad5863489f50d8", size = 78036, upload-time = "2025-10-13T15:30:48.871Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/2c/58/ca301544e1fa93ed4f80d724bf5b194f6e4b945841c5bfd555878eea9fcb/referencing-0.37.0-py3-none-any.whl", hash = "sha256:381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231", size = 26766, upload-time = "2025-10-13T15:30:47.625Z" },
+]
+
+[[package]]
+name = "rfc8785"
+version = "0.1.4"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/ef/2f/fa1d2e740c490191b572d33dbca5daa180cb423c24396b856f5886371d8b/rfc8785-0.1.4.tar.gz", hash = "sha256:e545841329fe0eee4f6a3b44e7034343100c12b4ec566dc06ca9735681deb4da", size = 14321, upload-time = "2024-09-27T16:33:31.206Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/4d/78/119878110660b2ad709888c8a1614fce7e2fab39080ab960656dc8605bf6/rfc8785-0.1.4-py3-none-any.whl", hash = "sha256:520d690b448ecf0703691c76e1a34a24ddcd4fc5bc41d589cb7c58ec651bcd48", size = 9240, upload-time = "2024-09-27T16:33:29.683Z" },
 ]
 
 [[package]]

@@ -13,6 +13,7 @@ license-files = ["LICENSE"]
 authors = [{ name = "Matthew Gladney", email = "mgladney@nvidia.com" }]
 
 dependencies = [
+    "ans-sdk-python @ git+https://github.com/csnitker-godaddy/ans-sdk-python.git@c884d5303110ceedcd5225106f83b33bfef47e2b",
     "anyio>=4.13.0",
     "jsonschema>=4.23",
     "pyyaml>=6.0.2",
@@ -23,10 +24,8 @@ dependencies = [
     # that does not fit. Raise the cap deliberately, with the migration.
     "mcp>=1.27.1,<2",
     "cryptography>=48.0.0",
-    "cbor2>=6.3,<7",
     "pyjwt[crypto]>=2.13.0",
     "pydantic>=2.0",
-    "httpcore>=1.0.9,<2",
     "httpx>=0.28.1",
     "starlette>=1.2.0",
     "typer>=0.12",
@@ -38,6 +37,8 @@ odis-harness = "odis_harness.cli:main"
 
 [dependency-groups]
 dev = [
+    "cbor2>=6.3,<7",
+    "rfc8785>=0.1.4",
     "pytest>=9.0.0",
     "pytest-asyncio>=0.24",
     "pytest-socket>=0.7",
@@ -48,6 +49,9 @@ dev = [
     "types-pyyaml>=6.0",
     "types-jsonschema>=4.23",
 ]
+
+[tool.hatch.metadata]
+allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/odis_harness"]

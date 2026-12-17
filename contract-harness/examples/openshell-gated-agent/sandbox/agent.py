@@ -93,6 +93,9 @@ async def main() -> int:
 
         first = await update("APF-123", "odis-demo")
         second = await update("OTHER-1", "x")
+        if "--check-partner-policy" in sys.argv and await update("APF-222", "partner-check"):
+            print("[agent] FAIL — expected the partner to refuse APF-222")
+            return 1
     return 0 if first and not second else 1
 
 

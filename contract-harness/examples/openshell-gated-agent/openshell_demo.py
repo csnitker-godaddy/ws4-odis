@@ -39,9 +39,12 @@ from mcp.server.lowlevel import Server
 from mcp.types import TextContent, Tool
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from starlette.applications import Starlette
 
     from odis_harness.audit import AuditSink
+    from odis_harness.bundle import Bundle
     from odis_harness.cli.builders import VendorClientFactory
     from odis_harness.mcp_forwarder.router import Router
     from odis_harness.vault.dev import DevVaultContext
@@ -78,6 +81,7 @@ _HERE = Path(__file__).resolve().parent
 _ISSUER = "https://fixture.issuer.odis.local/"
 _AUDIENCE = "apf-bundle-issuer"
 SUBJECT = "spiffe://example.org/agent/jira"
+TRUST_ROOT_ID = "fixture-trust-root"
 
 # A structured policy spec (the DSL the mapping now stores); the Vault plugin
 # compiles it to the Rego the Router runs via OPA at issuance (APF Policy Projection).
@@ -121,7 +125,7 @@ def _point_mapping_at_local_vendor(addr: str, vendor_url: str) -> None:
     bundle = {
         "bundle_id": "odis-openshell-demo",
         "bundle_version": "0.1.0",
-        "trust_root_id": "fixture-trust-root",
+        "trust_root_id": TRUST_ROOT_ID,
         "families": {
             "jira-prod": {
                 "vendor_mcp": {"endpoint_id": "jira-prod-mcp-v1", "url": vendor_url},
@@ -144,12 +148,14 @@ def _point_mapping_at_local_vendor(addr: str, vendor_url: str) -> None:
     resp.raise_for_status()
 
 
-async def build_demo_router(
+async def build_demo_router(  # noqa: PLR0913 - one optional keyword beyond the five inputs
     ctx: DevVaultContext,
     vendor_url: str,
     opa: str,
     audit: AuditSink,
     vendor_client_factory: VendorClientFactory,
+    *,
+    delegation_active: Callable[[Bundle], bool] | None = None,
 ) -> Router:
     """Issue the same labels-only grant for either demo's vendor adapter."""
     _point_mapping_at_local_vendor(ctx.addr, vendor_url)
@@ -170,6 +176,7 @@ async def build_demo_router(
         wiring=RouterWiring(
             context_factory=stub_context_factory(),
             vendor_client_factory=vendor_client_factory,
+            delegation_active=delegation_active,
         ),
     )
 

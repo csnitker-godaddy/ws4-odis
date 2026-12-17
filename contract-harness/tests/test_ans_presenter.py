@@ -1,190 +1,162 @@
-"""The OpenShell example's ANS boundary, including loopback HTTPS."""
+"""The OpenShell example's caller proof, Router decisions and HTTPS exchange."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
-import hashlib
 import json
-from contextlib import AsyncExitStack
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from unittest.mock import Mock
 from uuid import uuid4
 
-import ans_fixture
 import httpx
 import jwt
 import pytest
-from ans_config import TrustConfig, registration
-from ans_demo import DemoPolicy, JiraPresenter
-from ans_fixture import generate, issue_identity, partner_fixtures, partner_sites
+from ans_config import caller_identity, registration
+from ans_demo import DemoPolicy, JiraPresenter, _check_run
+from ans_fixture import partner_tls
 from ans_partner import PATH, Partner
-from cryptography import x509
-from cryptography.hazmat.primitives.asymmetric import ec
+from ans_sdk import Artifacts
 from openshell_demo import SUBJECT
-from starlette.applications import Starlette
-from starlette.responses import Response
-from starlette.routing import Route
 
-from odis_harness.bridge.ans import AnsSigner, evidence_headers, read_evidence
-from odis_harness.bridge.ans_log import TrustedLog
-from odis_harness.cli.builders import VendorClientContext
+from odis_harness.bridge.audit import CredentialHandle
+from odis_harness.cli.builders import (
+    RouterWiring,
+    VendorClientContext,
+    build_router_from_bundle,
+)
 from odis_harness.mcp_forwarder.identity import CallerIdentity
 from odis_harness.mcp_forwarder.router import McpRefusal
 from odis_harness.mcp_forwarder.transports import free_loopback_port, serving_http
-from odis_harness.mcp_forwarder.vendor_client import TRACE_HEADER_NAME, VendorUnreachable
+from odis_harness.mcp_forwarder.vendor_client import (
+    TRACE_HEADER_NAME,
+    PresentationRefusedError,
+    VendorUnreachable,
+)
 from tests import factories
 
 pytestmark = pytest.mark.enable_socket  # asyncio uses a local socket pair.
-_EAST = partner_fixtures()["east"]
-PARTNER_URL = _EAST.url
+_URL = f"https://partner.example{PATH}"
 _RECORD = registration()
 _BINDING = _RECORD.binding_for("local")
 _CALLER = CallerIdentity.verified(SUBJECT)
-_ACTION = {"issue_key": "APF-123", "fields": {"labels": ["one"]}}
+_ACTION = {"issue_key": "APF-123", "fields": {"labels": ["odis-demo"]}}
+_SIGNED = "odis.bridge.ans_signed_request"
 
 
 @pytest.fixture
-async def site():
-    async with AsyncExitStack() as stack:
-        [partner] = await partner_sites(stack, None, ["east"])
-        url = httpx.URL(partner.peer.url).copy_with(port=free_loopback_port())
-        yield replace(partner, peer=replace(partner.peer, url=str(url)))
+async def caller():
+    async with caller_identity() as (_, signer, keys):
+        yield signer, keys
 
 
-def _context(url=PARTNER_URL):
+def _partner(keys, url=_URL, allowed=_BINDING):
+    return Partner(keys, url=url, caller_id=allowed.registration_id, caller_name=allowed.ans_name)
+
+
+def _context(url=_URL):
     family = factories.family(url=url)
-    expires = (datetime.now(UTC) + timedelta(minutes=5)).isoformat()
     return VendorClientContext(
         family_name="jira-prod",
         family=family,
         bundle=replace(
             factories.bundle(family),
             actor=SUBJECT,
-            expires_at=expires,
+            expires_at=(datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
             bundle_id=_RECORD.policy_profile_ref,
         ),
         audit=factories.CapturingAuditSink(),
     )
 
 
-async def test_proof_binds_the_wire_body_identity_and_status():
-    signer, _ = await issue_identity(_BINDING)
+async def test_method_b_uses_the_final_request_and_current_caller_evidence(caller):
+    signer, _ = caller
     request = httpx.Request("POST", "https://Partner.Example:443/%2F", json=_ACTION)
     handle = signer.sign(request)
-    proof = jwt.decode_complete(
-        request.headers["dpop"], signer.key.public_key(), algorithms=["ES256"]
-    )
-    header, claims = proof["header"], proof["payload"]
-    assert set(header) == {"alg", "typ", "jwk", "x5c"}
-    assert set(header["jwk"]) == {"kty", "crv", "x", "y"}
+    proof = request.headers["dpop"]
+    claims = jwt.decode(proof, signer.dpop.certificate.public_key(), algorithms=["ES256"])
     assert claims["htm"] == "POST"
     assert claims["htu"] == "https://partner.example/%2F"
-    assert claims["ans_profile"] == 2
-    assert claims["ans_agent_id"] == str(_BINDING.registration_id)
-    assert claims["jti"] == handle
+    assert claims["ans_profile"] == 1
     assert "ath" not in claims
-    status = base64.b64decode(request.headers["x-ans-status-token"], validate=True)
-    assert status == signer.evidence.status
-    for claim, raw in (("ans_content_digest", request.content), ("ans_status_digest", status)):
-        assert claims[claim] == base64.urlsafe_b64encode(
-            hashlib.sha256(raw).digest()
-        ).decode().rstrip("=")
+    assert handle == CredentialHandle.of(proof)
+    assert Artifacts.from_headers(request.headers.raw) == signer.supplier.current()[0]
     with pytest.raises(ValueError, match="unsigned"):
         signer.sign(request)
 
 
-async def test_signer_rejects_mismatched_key_and_expired_evidence():
-    signer, _ = await issue_identity(_BINDING)
-    with pytest.raises(ValueError, match="matching"):
-        AnsSigner(evidence=signer.evidence, key=ec.generate_private_key(ec.SECP256R1()))
-    expired = replace(signer, evidence=replace(signer.evidence, expires_at=0))
-    request = httpx.Request("POST", PARTNER_URL, json=_ACTION)
-    with pytest.raises(ValueError, match="validity"):
-        expired.sign(request)
+@pytest.mark.parametrize(
+    ("url", "headers"),
+    [
+        ("http://partner.example/", {}),
+        ("https://user@partner.example/", {}),
+        (f"{_URL}?query=a", {}),
+        (f"{_URL}#part", {}),
+        (_URL, {"Authorization": "Bearer private"}),
+        (_URL, {"X-SCITT-Receipt": "other"}),
+        (_URL, {"X-ANS-Status-Token": "other"}),
+    ],
+)
+async def test_signer_refuses_credentials_and_unsigned_url_components(caller, url, headers):
+    signer, _ = caller
+    request = httpx.Request("POST", url, headers=headers, json=_ACTION)
+    with pytest.raises(ValueError, match="unsigned"):
+        signer.sign(request)
     assert "dpop" not in request.headers
 
 
-@pytest.mark.parametrize("artifact", ["receipt", "status"])
-async def test_partner_verifies_the_log_signatures_on_the_request(artifact):
-    signer, log = await issue_identity(_BINDING)
-    partner = Partner(_BINDING, log, url=PARTNER_URL, headers={})
-    raw = getattr(signer.evidence, artifact)
-    altered = raw[:-1] + bytes([raw[-1] ^ 1])
-    # The proof still covers the transmitted token, isolating the log signature check.
-    bad = replace(signer, evidence=replace(signer.evidence, **{artifact: altered}))
-    request = httpx.Request("POST", PARTNER_URL, json=_ACTION)
-    bad.sign(request)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=partner.app)) as client:
-        assert (await client.send(request)).status_code == 401
-    assert not partner.seen
-
-
-@pytest.mark.parametrize("mismatch", ["log", "registration", "certificate"])
-async def test_partner_requires_the_expected_registration_and_its_authorized_key(mismatch):
-    signer, log = await issue_identity(_BINDING)
-    other, other_log = await issue_identity(_BINDING)
-    expected = _BINDING
-    if mismatch == "log":
-        log = other_log
-    elif mismatch == "registration":
-        expected = _BINDING.model_copy(update={"registration_id": uuid4()})
-    else:
-        evidence = replace(signer.evidence, certificate=other.evidence.certificate)
-        signer = AnsSigner(key=other.key, evidence=evidence)
-    partner = Partner(expected, log, url=PARTNER_URL, headers={})
-    request = httpx.Request("POST", PARTNER_URL, json=_ACTION)
+@pytest.mark.parametrize("header", ["X-SCITT-Receipt", "X-ANS-Status-Token", "DPoP"])
+async def test_receiver_rejects_invalid_and_duplicate_evidence(caller, header):
+    signer, keys = caller
+    partner = _partner(keys)
+    request = httpx.Request("POST", _URL, json=_ACTION)
     signer.sign(request)
+    altered = request.headers.copy()
+    if header == "DPoP":
+        altered[header] = "invalid"
+    else:
+        raw = base64.b64decode(altered[header])
+        altered[header] = base64.b64encode(raw[:-1] + bytes([raw[-1] ^ 1])).decode()
+    duplicate = [*request.headers.multi_items(), (header, request.headers[header])]
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=partner.app)) as client:
-        assert (await client.send(request)).status_code == 401
-    assert not partner.accepted
+        for headers in (altered, duplicate):
+            response = await client.post(_URL, content=request.content, headers=headers)
+            assert response.status_code == 401
+    assert not partner.verified
     assert not partner.labels
 
 
-async def test_altered_requests_do_not_consume_proof_and_replay_is_refused():
-    signer, log = await issue_identity(_BINDING)
-    partner = Partner(_BINDING, log, url=PARTNER_URL, headers={})
-    request = httpx.Request("POST", PARTNER_URL, json=_ACTION)
+async def test_receiver_checks_url_body_and_replay_before_updating(caller):
+    signer, keys = caller
+    partner = _partner(keys)
+    request = httpx.Request("POST", _URL, json=_ACTION)
     handle = signer.sign(request)
+    wrong_url = httpx.Request("POST", f"{_URL}/elsewhere", json=_ACTION)
+    signer.sign(wrong_url)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=partner.app)) as client:
-        bad_body = httpx.Request(
-            "POST", PARTNER_URL, content=request.content + b" ", headers=request.headers
-        )
-        assert (await client.send(bad_body)).status_code == 401
-        for header in ("dpop", "x-scitt-receipt", "x-ans-status-token"):
-            altered = httpx.Request("POST", PARTNER_URL, json=_ACTION, headers=request.headers)
-            altered.headers[header] = "invalid"
-            assert (await client.send(altered)).status_code == 401
-        assert not partner.seen
+        assert (await client.post(_URL, json=_ACTION, headers=wrong_url.headers)).status_code == 401
+        changed = await client.post(_URL, content=request.content + b" ", headers=request.headers)
+        assert changed.status_code == 401
+        assert not partner.verified
         pair = await asyncio.gather(client.send(request), client.send(request))
         assert sorted(r.status_code for r in pair) == [200, 401]
-    assert set(partner.accepted) == {handle}
+    assert set(partner.verified) == {handle.fingerprint}
 
 
-@pytest.mark.parametrize(
-    ("claim", "value"),
-    [
-        ("ans_agent_id", "c6099048-63b0-4031-b007-40b6c695d1ca"),
-        ("ans_status_digest", "other"),
-        ("ans_profile", 1),
-        ("htu", "https://other.example/update_issue"),
-        ("iat", 0),
-    ],
-)
-async def test_partner_rejects_a_valid_signature_with_incorrect_binding(claim, value):
-    signer, log = await issue_identity(_BINDING)
-    partner = Partner(_BINDING, log, url=PARTNER_URL, headers={})
-    request = httpx.Request("POST", PARTNER_URL, json=_ACTION)
-    signer.sign(request)
-    proof = jwt.decode_complete(
-        request.headers["dpop"], signer.key.public_key(), algorithms=["ES256"]
-    )
-    request.headers["DPoP"] = jwt.encode(
-        {**proof["payload"], claim: value}, signer.key, algorithm="ES256", headers=proof["header"]
-    )
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=partner.app)) as client:
-        assert (await client.send(request)).status_code == 401
-    assert not partner.seen
+async def test_receiver_distinguishes_untrusted_proof_from_unauthorized_caller(caller):
+    signer, keys = caller
+    other = _BINDING.model_copy(update={"registration_id": uuid4()})
+    async with caller_identity() as (_, _, other_keys):
+        for partner, status in (
+            (_partner(other_keys), 401),
+            (_partner(keys, allowed=other), 403),
+        ):
+            request = httpx.Request("POST", _URL, json=_ACTION)
+            signer.sign(request)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=partner.app)) as client:
+                assert (await client.send(request)).status_code == status
+            assert not partner.labels
 
 
 @pytest.mark.parametrize(
@@ -198,77 +170,67 @@ async def test_partner_rejects_a_valid_signature_with_incorrect_binding(claim, v
         {"provider_entitlements": {"jira-prod": {"endpoint_id": "other-endpoint"}}},
     ],
 )
-async def test_grant_and_signer_must_belong_to_the_same_registration(changes, site):
-    signer, _ = await issue_identity(_BINDING)
+async def test_grant_and_signer_must_belong_to_the_same_registration(changes, caller):
+    signer, _ = caller
     with pytest.raises(ValueError, match=r"Grant|Registration"):
-        JiraPresenter(
-            _context(site.peer.url), _RECORD.model_copy(update=changes), signer, site.peer
-        )
+        JiraPresenter(_context(), _RECORD.model_copy(update=changes), signer, Mock())
 
 
-async def test_registration_expiry_after_approval_prevents_signing(monkeypatch, site):
-    signer, _ = await issue_identity(_BINDING)
-    adapter = JiraPresenter(_context(site.peer.url), _RECORD, signer, site.peer)
-    monkeypatch.setattr(type(_RECORD), "current", lambda self: False)
-    with pytest.raises(VendorUnreachable):
-        await adapter.call_tool("update_issue", _ACTION, correlation_id="private")
-    assert not adapter.calls
-
-
-async def test_presenter_checks_grant_target_and_never_follows_redirects(site):
-    signer, _ = await issue_identity(_BINDING)
-    ctx = _context(site.peer.url)
+async def test_presenter_only_posts_once_to_the_granted_https_destination(caller):
+    signer, _ = caller
+    ctx = _context()
     sent = []
 
-    async def redirect(request):
-        sent.append((request, await request.body()))
-        if request.method == "HEAD":
-            return Response(headers=site.headers)
-        return Response(
-            status_code=307, headers={**site.headers, "Location": "https://other.example/"}
-        )
+    def redirect(request):
+        sent.append(request)
+        return httpx.Response(307, headers={"Location": "https://other.example/"})
 
-    app = Starlette(routes=[Route(PATH, redirect, methods=["HEAD", "POST"])])
-    async with serving_http(app, port=httpx.URL(site.peer.url).port, ssl_certfile=str(site.pem)):
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(redirect), follow_redirects=True
+    ) as client:
         for wrong in (
             replace(ctx, family=factories.family(url="https://other.example/")),
             replace(ctx, bundle=replace(ctx.bundle, actor="another-agent")),
-            replace(ctx, family=factories.family(url=site.peer.url, default_mode="permissive")),
+            replace(ctx, family=factories.family(url=_URL, default_mode="permissive")),
+            _context("http://partner.example/"),
         ):
             with pytest.raises(ValueError, match="Grant"):
-                JiraPresenter(wrong, _RECORD, signer, site.peer)
-        adapter = JiraPresenter(ctx, _RECORD, signer, site.peer)
-        with pytest.raises(VendorUnreachable):
-            await adapter.call_tool("other_tool", _ACTION, correlation_id="private")
-        malformed = await adapter.call_tool(
-            "update_issue", {**_ACTION, "fields": {}}, correlation_id="private"
-        )
-        assert malformed.is_error
-        assert not adapter.calls
+                JiraPresenter(wrong, _RECORD, signer, client)
+        adapter = JiraPresenter(ctx, _RECORD, signer, client)
+        for name, args in (("other_tool", _ACTION), ("update_issue", {**_ACTION, "fields": {}})):
+            with pytest.raises(PresentationRefusedError):
+                await adapter.call_tool(name, args, correlation_id=str(uuid4()))
         assert not sent
-        result = await adapter.call_tool("update_issue", _ACTION, correlation_id="private")
+        assert not ctx.audit.events
+        result = await adapter.call_tool("update_issue", _ACTION, correlation_id=str(uuid4()))
     assert result.is_error
-    (head, empty), (post, body) = sent
-    assert head.method == "HEAD"
-    assert not empty
-    assert set(head.headers) == {"host"}
-    assert head.client == post.client
-    assert str(head.url) == str(post.url) == site.peer.url
-    assert "authorization" not in post.headers
-    assert TRACE_HEADER_NAME not in post.headers
-    assert json.loads(body) == _ACTION
-    assert list(adapter.calls.values()) == [("private", None)]
+    [request] = sent
+    assert request.method == "POST"
+    assert str(request.url) == _URL
+    assert "authorization" not in request.headers
+    assert TRACE_HEADER_NAME not in request.headers
+    assert json.loads(request.content) == _ACTION
+    [event] = ctx.audit.events
+    assert event.extra["http_status"] == 307
+    assert event.extra["partner_request_id"] is None
+    for header in ("dpop", "x-scitt-receipt", "x-ans-status-token"):
+        assert request.headers[header] not in ctx.audit.output.getvalue()
 
 
 @pytest.mark.requires_opa
-async def test_only_router_approved_updates_are_signed(opa_binary, capsys, site):
-    signer, log = await issue_identity(_BINDING)
-    partner = Partner(_BINDING, log, url=site.peer.url, headers=site.headers)
-    ctx = _context(site.peer.url)
-    async with serving_http(
-        partner.app, port=httpx.URL(site.peer.url).port, ssl_certfile=str(site.pem)
+async def test_only_router_approved_updates_are_signed(opa_binary, capsys, caller, tmp_path):
+    signer, keys = caller
+    port = free_loopback_port()
+    url = f"https://127.0.0.1:{port}{PATH}"
+    partner = _partner(keys, url)
+    pem = tmp_path / "server.pem"
+    ctx = _context(url)
+    tls = partner_tls(pem)
+    async with (
+        serving_http(partner.app, port=port, ssl_certfile=str(pem)),
+        httpx.AsyncClient(verify=tls, trust_env=False) as client,
     ):
-        adapter = JiraPresenter(ctx, _RECORD, signer, site.peer)
+        adapter = JiraPresenter(ctx, _RECORD, signer, client)
         router = factories.router(
             ctx.bundle,
             opa_binary=opa_binary,
@@ -276,245 +238,173 @@ async def test_only_router_approved_updates_are_signed(opa_binary, capsys, site)
             audit=ctx.audit,
             policy_evaluator=DemoPolicy(opa_binary=opa_binary, record=_RECORD),
         )
-        await adapter.list_tools()
-        for caller in (
+        for actor in (
             None,
             CallerIdentity(agent_id=SUBJECT),
             CallerIdentity.verified("spiffe://example.org/agent/other"),
         ):
             with pytest.raises(McpRefusal, match="deny"):
-                await router.forward(
-                    "jira-prod", ctx.family, "update_issue", _ACTION, caller=caller
-                )
-        for args, reason in (
-            ({**_ACTION, "issue_key": "OTHER-1"}, "deny"),
-            ({**_ACTION, "fields": {"summary": "no"}}, "obligation_violation"),
-            ({**_ACTION, "url": "https://other.example/"}, "obligation_violation"),
+                await router.forward("jira-prod", ctx.family, "update_issue", _ACTION, caller=actor)
+        for args in (
+            {**_ACTION, "fields": {"summary": "no"}},
+            {**_ACTION, "url": "https://elsewhere.example/"},
         ):
-            with pytest.raises(McpRefusal, match=reason):
+            with pytest.raises(McpRefusal, match="obligation_violation"):
                 await router.forward("jira-prod", ctx.family, "update_issue", args, caller=_CALLER)
-        assert not adapter.calls
-        assert not partner.seen
+        assert _SIGNED not in ctx.audit.event_types
         assert partner.requests == 0
-        denied_output = capsys.readouterr().out
-        assert "[OPA] DENY" in denied_output
-        assert "Signed POST" not in denied_output
-        allowed = await router.forward(
-            "jira-prod", ctx.family, "update_issue", _ACTION, caller=_CALLER
+        assert "Signed POST" not in capsys.readouterr().out
+        start = len(ctx.audit.events)
+
+        async def update(issue):
+            return await router.forward(
+                "jira-prod",
+                ctx.family,
+                "update_issue",
+                {**_ACTION, "issue_key": issue},
+                caller=_CALLER,
+            )
+
+        assert not (await update("APF-123")).is_error
+        with pytest.raises(McpRefusal, match="deny"):
+            await update("OTHER-1")
+        assert partner.requests == 1
+        assert (await update("APF-222")).is_error
+
+    trace = capsys.readouterr().out
+    assert trace.index("[OPA] ALLOW") < trace.index("Signed POST") < trace.index("[partner]")
+    assert trace.count("Signed POST") == 2
+    assert all(value not in trace for value in signer.supplier.headers().values())
+    events = [json.loads(line) for line in ctx.audit.output.getvalue().splitlines()][start:]
+    assert _check_run(events, partner, SUBJECT) == 0
+    assert partner.labels == ["odis-demo"]
+    signed = [e for e in events if e["event_type"] == _SIGNED]
+    assert [e["extra"]["http_status"] for e in signed] == [200, 403]
+    for event in signed:
+        assert event["extra"]["caller"] == _BINDING.model_dump(mode="json")
+        assert event["extra"]["target"]["endpoint_id"] == ctx.family.vendor_mcp.endpoint_id
+        assert event["bundle_id"] == ctx.bundle.bundle_id
+        assert event["extra"]["partner_request_id"] == partner.verified[event["extra"]["proof"]]
+        assert not event["apf_semantic_enforcement"]
+
+
+@pytest.mark.parametrize("answers", [[False], [None], [True, False], [True, None], [True, True]])
+async def test_delegation_is_checked_at_dispatch_and_again_before_signing(
+    caller, answers, monkeypatch
+):
+    signer, keys = caller
+    sign = Mock(wraps=signer.dpop.sign)
+    monkeypatch.setattr(signer.dpop, "sign", sign)
+    partner = _partner(keys)
+    ctx = _context()
+    check = Mock(side_effect=answers)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=partner.app)) as client:
+        router = await build_router_from_bundle(
+            bundle=ctx.bundle,
+            opa_binary="",
+            audit=ctx.audit,
+            wiring=RouterWiring(
+                context_factory=factories.context_factory(),
+                vendor_client_factory=lambda context: JiraPresenter(
+                    context, _RECORD, signer, client
+                ),
+                delegation_active=check,
+            ),
         )
-        assert not allowed.is_error
-        assert partner.labels == ["one"]
-        handle, request_id = next(iter(partner.accepted.items()))
-        assert adapter.calls == {handle: (ctx.audit.events[-1].correlation_id, request_id)}
-        trace = capsys.readouterr().out
-        assert (
-            trace.index("[OPA] ALLOW")
-            < trace.index("Verified partner")
-            < trace.index("Signed POST")
-            < trace.index("[partner]")
-        )
-        assert f"DPoP jti={handle}" in trace
-        assert f"HTTP 200  request ID={request_id}" in trace
-        assert base64.b64encode(signer.evidence.status).decode() not in trace
-        assert base64.b64encode(signer.evidence.receipt).decode() not in trace
-        other = await router.forward(
-            "jira-prod",
-            ctx.family,
-            "update_issue",
-            {**_ACTION, "issue_key": "APF-222"},
-            caller=_CALLER,
-        )
-        assert other.is_error  # The partner grants only APF-123.
-        assert partner.requests == 2
-        assert len(adapter.calls) == len(partner.seen) == 2
-        assert len(partner.accepted) == 1
+        router.policy_evaluator = factories.AllowAllPolicyEvaluator()
+        forward = router.forward("jira-prod", ctx.family, "update_issue", _ACTION, caller=_CALLER)
+        if all(answers):
+            assert not (await forward).is_error
+            sign.assert_called_once()
+            assert partner.requests == 1
+            assert ctx.audit.event_types == [_SIGNED, "odis.mcp.forward"]
+        else:
+            with pytest.raises(McpRefusal, match="delegation_inactive"):
+                await forward
+            sign.assert_not_called()
+            assert ctx.audit.event_types == ["odis.mcp.forward_refused"]
+            assert ctx.audit.events[0].reason_code == "delegation_inactive"
+            assert partner.requests == 0
+    assert [call.args for call in check.call_args_list] == [(ctx.bundle,)] * len(answers)
 
 
-async def test_same_caller_can_reach_two_independent_logs(capsys):
-    signer, caller_log = await issue_identity(_BINDING)
-    async with AsyncExitStack() as stack:
-        east, west = await partner_sites(stack, None, ["east", "west"])
-        assert east.peer.logs is west.peer.logs
-        assert east.peer.expected is west.peer.expected is None
-        for name, site in (("east", east), ("west", west)):
-            port = free_loopback_port()
-            url = str(httpx.URL(site.peer.url).copy_with(port=port))
-            partner = Partner(_BINDING, caller_log, url=url, headers=site.headers)
-            adapter = JiraPresenter(_context(url), _RECORD, signer, replace(site.peer, url=url))
-            async with serving_http(partner.app, port=port, ssl_certfile=str(site.pem)):
-                result = await adapter.call_tool("update_issue", _ACTION, correlation_id="local")
-            assert not result.is_error
-            assert partner.labels == ["one"]
-            assert partner.accepted.keys() == adapter.calls.keys()
-            identity = partner_fixtures()[name].binding
-            trace = capsys.readouterr().out
-            assert f"Verified partner {identity.ans_name} via tl.{name}.example.test" in trace
-            assert f"Partner agentId={identity.registration_id}" in trace
-
-
-@pytest.mark.parametrize(
-    "problem", ["id", "name", "log", "untrusted", "hostname", "leaf", "missing", "invalid"]
-)
-async def test_failed_partner_identity_never_receives_proof_or_body(site, tmp_path, problem):
-    signer, caller_log = await issue_identity(_BINDING)
-    peer = site.peer
-    pem = site.pem
-    binding = _EAST.binding
-    headers = site.headers.copy()
-    if problem == "id":
-        peer = replace(peer, expected=binding.model_copy(update={"registration_id": uuid4()}))
-    elif problem == "name":
-        peer = replace(peer, expected=binding.model_copy(update={"ans_name": "ans://other.test"}))
-    elif problem == "log":
-        peer = replace(peer, expected=binding.model_copy(update={"registry": "west-log"}))
-    elif problem == "untrusted":
-        peer = replace(peer, logs={"west-log": peer.logs["west-log"]})
-    elif problem == "hostname":
-        peer = replace(peer, url=peer.url.replace("jira.east", "jira.west"))
-    elif problem == "leaf":
-        # This leaf is trusted for the right DNS name, but absent from validServerCerts.
-        pem = tmp_path / "other.pem"
-        peer = replace(peer, tls=generate(binding).partner_tls(pem))
-    elif problem == "missing":
-        headers.pop("X-SCITT-Receipt")
-    elif problem == "invalid":
-        headers["X-ANS-Status-Token"] = "invalid"
-    partner = Partner(_BINDING, caller_log, url=peer.url, headers=headers)
-    adapter = JiraPresenter(_context(peer.url), _RECORD, signer, peer)
-    async with serving_http(partner.app, port=httpx.URL(peer.url).port, ssl_certfile=str(pem)):
-        with pytest.raises(VendorUnreachable):
-            await adapter.call_tool("update_issue", _ACTION, correlation_id="private")
-    assert not adapter.calls
-    assert not partner.requests
-    assert not partner.labels
-
-
-async def test_registration_host_and_server_certificate_are_independent_checks(site):
-    peer = site.peer
-    receipt, token = read_evidence(httpx.Headers(site.headers))
-    leaf = x509.load_pem_x509_certificate(site.pem.read_bytes())
-    log = TrustedLog.for_receipt(peer.logs, receipt)
-    with pytest.raises(ValueError, match="host"):
-        await log.verify_server(receipt=receipt, token=token, certificate=leaf, host="other.test")
-    with pytest.raises(ValueError, match="certificate"):
-        await log.verify_snapshot(
-            binding=_EAST.binding, receipt=receipt, token=token, certificate=leaf
-        )
-
-
-@pytest.mark.parametrize("problem", ["close", "redirect", "duplicate", "oversize", "post"])
-async def test_peer_evidence_must_be_present_on_the_same_connection(site, problem):
-    signer, _ = await issue_identity(_BINDING)
-    adapter = JiraPresenter(_context(site.peer.url), _RECORD, signer, site.peer)
-    seen = []
-
-    async def reply(request):
-        seen.append(request.method)
-        if request.method == "POST":
-            return Response("unverified", headers={"X-Request-ID": "untrusted"})
-        response = Response(headers=site.headers)
-        if problem == "close":
-            response.headers["Connection"] = "close"
-        elif problem == "redirect":
-            response.status_code = 302
-            response.headers["Location"] = "https://other.test"
-        elif problem == "duplicate":
-            response.headers.append("X-SCITT-Receipt", site.headers["X-SCITT-Receipt"])
-        elif problem == "oversize":
-            response.headers["X-ANS-Status-Token"] = "A" * 8193
-        return response
-
-    app = Starlette(routes=[Route(PATH, reply, methods=["HEAD", "POST"])])
-    async with serving_http(app, port=httpx.URL(site.peer.url).port, ssl_certfile=str(site.pem)):
-        with pytest.raises(VendorUnreachable):
-            await adapter.call_tool("update_issue", _ACTION, correlation_id="private")
-    if problem == "post":
-        assert seen == ["HEAD", "POST"]
-        assert list(adapter.calls.values()) == [("private", None)]
-    else:
-        assert seen == ["HEAD"]
-        assert not adapter.calls
-
-
-def test_partner_pin_cannot_add_a_trusted_log(tmp_path):
-    config = TrustConfig.load().model_dump(mode="json")
-    config["pins"][PARTNER_URL] = _EAST.binding.model_dump(mode="json")
-    config["pins"][PARTNER_URL]["registry"] = "unconfigured"
-    (tmp_path / "ans-trust.json").write_text(json.dumps(config))
-    with pytest.raises(ValueError, match="Untrusted partner registry"):
-        TrustConfig.load(tmp_path)
-
-
-async def test_registration_pin_applies_only_to_its_authorized_url(tmp_path, site):
-    url = site.peer.url
-    config = TrustConfig.load().model_dump(mode="json")
-    config["pins"][url] = _EAST.binding.model_dump(mode="json")
-    (tmp_path / "ans-trust.json").write_text(json.dumps(config))
-    trust = TrustConfig.load(tmp_path)
-    pinned = trust.peer(url, site.peer.logs)
-    assert pinned.expected == _EAST.binding
-    assert trust.peer(url + "/other", site.peer.logs).expected is None
-    peer = replace(pinned, network=site.peer.network, tls=site.peer.tls)
-    signer, log = await issue_identity(_BINDING)
-    partner = Partner(_BINDING, log, url=url, headers=site.headers)
-    async with serving_http(partner.app, port=httpx.URL(url).port, ssl_certfile=str(site.pem)):
-        adapter = JiraPresenter(_context(url), _RECORD, signer, peer)
-        result = await adapter.call_tool("update_issue", _ACTION, correlation_id="local")
-        assert not result.is_error
-        assert partner.accepted.keys() == adapter.calls.keys()
-
-
-async def test_response_must_keep_the_identity_verified_before_signing(site, monkeypatch, tmp_path):
-    # Two trusted logs independently attest the same HTTPS server and name.
-    leaf = x509.load_pem_x509_certificate(site.pem.read_bytes())
-    other = _EAST.binding.model_copy(update={"registry": "west-log", "registration_id": uuid4()})
-    registry = TrustConfig.load().registries[other.registry]
+async def test_expired_registration_or_unavailable_evidence_stops_before_signing(
+    caller, monkeypatch
+):
+    signer, _ = caller
+    ctx = _context()
+    adapter = JiraPresenter(ctx, _RECORD, signer, Mock())
+    router = factories.router(
+        ctx.bundle,
+        opa_binary="",
+        vendor=adapter,
+        audit=ctx.audit,
+        policy_evaluator=factories.AllowAllPolicyEvaluator(),
+    )
     with monkeypatch.context() as patch:
-        patch.setattr(ans_fixture, "_certificate", lambda _: (None, leaf))
-        fixture = generate(other, registry.origin)
-    path = f"/v1/agents/{other.registration_id}"
-    receipt = fixture.responses[f"{path}/receipt"]
-    token = fixture.responses[f"{path}/status-token"]
-    url = httpx.URL(site.peer.url)
-    seen = []
+        patch.setattr(type(_RECORD), "current", lambda self: False)
+        with pytest.raises(McpRefusal, match="deny"):
+            await router.forward("jira-prod", ctx.family, "update_issue", _ACTION, caller=_CALLER)
+    await signer.supplier.aclose()
+    with pytest.raises(McpRefusal, match="presentation_failed"):
+        await router.forward("jira-prod", ctx.family, "update_issue", _ACTION, caller=_CALLER)
+    assert _SIGNED not in ctx.audit.event_types
+    adapter.client.send.assert_not_called()
 
-    async def reply(request):
-        seen.append(request.method)
-        if request.method == "HEAD":
-            return Response(headers=site.headers)
-        return Response("changed identity", headers=evidence_headers(receipt, token))
 
-    app = Starlette(routes=[Route(PATH, reply, methods=["HEAD", "POST"])])
-    signer, _ = await issue_identity(_BINDING)
+@pytest.mark.parametrize("error", [httpx.ReadTimeout, asyncio.CancelledError])
+async def test_no_response_still_records_one_signature_and_never_retries(caller, error):
+    signer, _ = caller
+    ctx = _context()
+    fail = Mock(side_effect=error("interrupted"))
+    correlation = str(uuid4())
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fail)) as client:
+        adapter = JiraPresenter(ctx, _RECORD, signer, client)
+        expected = VendorUnreachable if error is httpx.ReadTimeout else error
+        with pytest.raises(expected):
+            await adapter.call_tool("update_issue", _ACTION, correlation_id=correlation)
+    fail.assert_called_once()
+    [event] = ctx.audit.events
+    assert event.event_type == _SIGNED
+    assert event.correlation_id == correlation
+    assert event.extra["http_status"] is None
+    assert event.extra["partner_request_id"] is None
+    assert (
+        event.extra["proof"]
+        == CredentialHandle.of(fail.call_args.args[0].headers["dpop"]).fingerprint
+    )
+
+
+async def test_tls_failure_never_delivers_request(caller, tmp_path):
+    signer, keys = caller
+    port = free_loopback_port()
+    url = f"https://127.0.0.1:{port}{PATH}"
+    partner = _partner(keys, url)
+    pem = tmp_path / "partner.pem"
+    partner_tls(pem)
+    ctx = _context(url)
     async with (
-        registry.open(other.registry, tmp_path, transport=fixture.transport()) as west,
-        serving_http(app, port=url.port, ssl_certfile=str(site.pem)),
+        serving_http(partner.app, port=port, ssl_certfile=str(pem)),
+        httpx.AsyncClient(trust_env=False) as client,
     ):
-        peer = replace(site.peer, logs={**site.peer.logs, other.registry: west})
-        verified = await west.verify_server(
-            certificate=leaf, receipt=receipt, token=token, host=url.host
-        )
-        assert verified == other
-        adapter = JiraPresenter(_context(str(url)), _RECORD, signer, peer)
+        adapter = JiraPresenter(ctx, _RECORD, signer, client)
         with pytest.raises(VendorUnreachable):
-            await adapter.call_tool("update_issue", _ACTION, correlation_id="private")
-    assert seen == ["HEAD", "POST"]
-    assert list(adapter.calls.values()) == [("private", None)]
+            await adapter.call_tool("update_issue", _ACTION, correlation_id=str(uuid4()))
+    assert partner.requests == 0
+    assert ctx.audit.event_types == [_SIGNED]
+    assert ctx.audit.events[0].extra["http_status"] is None
 
 
-async def test_approval_is_rechecked_after_partner_authentication(monkeypatch, site):
-    signer, _ = await issue_identity(_BINDING)
-    adapter = JiraPresenter(_context(site.peer.url), _RECORD, signer, site.peer)
-    seen = []
-
-    async def expire(request):
-        seen.append(request.method)
-        monkeypatch.setattr(type(_RECORD), "current", lambda self: False)
-        return Response(headers=site.headers)
-
-    app = Starlette(routes=[Route(PATH, expire, methods=["HEAD", "POST"])])
-    async with serving_http(app, port=httpx.URL(site.peer.url).port, ssl_certfile=str(site.pem)):
-        with pytest.raises(VendorUnreachable, match="expired"):
-            await adapter.call_tool("update_issue", _ACTION, correlation_id="local")
-    assert seen == ["HEAD"]
-    assert not adapter.calls
+@pytest.mark.parametrize("values", [["a", "b"], ["x" * 129], [""], ["bad\nvalue"]])
+async def test_unusable_partner_request_id_is_omitted(caller, values):
+    signer, _ = caller
+    ctx = _context()
+    headers = [("X-Request-ID", value) for value in values]
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, headers=headers))
+    ) as client:
+        adapter = JiraPresenter(ctx, _RECORD, signer, client)
+        await adapter.call_tool("update_issue", _ACTION, correlation_id=str(uuid4()))
+    [event] = ctx.audit.events
+    assert event.extra["http_status"] == 200
+    assert event.extra["partner_request_id"] is None

@@ -295,6 +295,7 @@ class VendorClientContext:
     family: Family
     bundle: Bundle
     audit: AuditSink
+    delegation_active: Callable[[Bundle], bool] | None = None
 
 
 #: What `RouterWiring.vendor_client_factory` is. Named because it appears in the
@@ -380,7 +381,11 @@ async def build_router_from_bundle(
     clients: dict[str, McpClient] = {
         name: wiring.vendor_client_factory(
             VendorClientContext(
-                family_name=name, family=family, bundle=bundle, audit=audit
+                family_name=name,
+                family=family,
+                bundle=bundle,
+                audit=audit,
+                delegation_active=wiring.delegation_active,
             )
         )
         for name, family in bundle.families_iter()

@@ -1,109 +1,69 @@
-"""ANS-6 Method B for a provider adapter sending a buffered HTTPS request.
-
-The adapter supplies the final request after authorization. Discovery and policy
-evaluation have no need for the signing key. This path does not carry OAuth tokens.
-"""
+"""Present a registered caller's ANS identity on a final, authorized HTTPS request."""
 
 from __future__ import annotations
 
-import base64
-import hashlib
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
-from uuid import uuid4
 
-import jwt
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.serialization import Encoding
-from jwt.algorithms import ECAlgorithm
+from ans_sdk import ANSName, ArtifactSupplier, KeyRefresher, VerificationError
+from ans_sdk.errors import UnknownKey
+from ans_sdk.verify import check_validity, fingerprint
+
+from odis_harness.bridge.audit import CredentialHandle
 
 if TYPE_CHECKING:
     import httpx
-    from cryptography import x509
+    from ans_sdk import Artifacts, DPoPSigner, LogClient, RootKeys
 
     from odis_harness.bridge.ans_registration import AnsBinding
 
-METHOD_B_V1 = 1
-METHOD_B_V2 = 2
-_MAX_HEADER = 8192
 
+class CallerArtifacts(ArtifactSupplier):
+    """Refresh trust only from the caller's configured log, outside the request path."""
 
-def evidence_headers(receipt: bytes, token: bytes) -> dict[str, str]:
-    return {
-        "X-SCITT-Receipt": base64.b64encode(receipt).decode("ascii"),
-        "X-ANS-Status-Token": base64.b64encode(token).decode("ascii"),
-    }
+    def __init__(
+        self, log: LogClient, binding: AnsBinding, keys: RootKeys, *, pinned: bool = False
+    ) -> None:
+        super().__init__(log, binding.registration_id, ANSName.parse(binding.ans_name), keys)
+        self._refresher = None if pinned else KeyRefresher(log, keys)
 
-
-def single_header(headers: httpx.Headers, name: str) -> str:
-    values = headers.get_list(name)
-    if len(values) != 1 or len(values[0]) > _MAX_HEADER:
-        message = f"Missing, duplicate or oversized {name} header"
-        raise ValueError(message)
-    return values[0]
-
-
-def read_evidence(headers: httpx.Headers) -> tuple[bytes, bytes]:
-    receipt = single_header(headers, "X-SCITT-Receipt")
-    token = single_header(headers, "X-ANS-Status-Token")
-    return base64.b64decode(receipt, validate=True), base64.b64decode(token, validate=True)
-
-
-def _digest(data: bytes) -> str:
-    return base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+    async def refresh(self, *, new_event: bool = False) -> None:
+        try:
+            await super().refresh(new_event=new_event)
+        except UnknownKey as exc:
+            if self._refresher is None:
+                raise
+            await self._refresher.refresh_unknown(exc)
+            await super().refresh(new_event=new_event)
 
 
 @dataclass(frozen=True, kw_only=True)
-class AnsEvidence:
-    """One trusted snapshot from the adapter's evidence cache, verified before use."""
-
-    binding: AnsBinding
-    certificate: x509.Certificate
-    receipt: bytes = field(repr=False)
-    status: bytes = field(repr=False)
-    issued_at: int
-    expires_at: int
-
-    def current(self, now: int) -> bool:
-        return (
-            max(self.issued_at, self.certificate.not_valid_before_utc.timestamp())
-            <= now
-            < min(self.expires_at, self.certificate.not_valid_after_utc.timestamp())
-        )
-
-
-@dataclass(kw_only=True)
 class AnsSigner:
-    evidence: AnsEvidence
-    key: ec.EllipticCurvePrivateKey = field(repr=False)
-    profile: int = METHOD_B_V2
-    _withdrawn: bool = field(default=False, init=False)
+    binding: AnsBinding
+    dpop: DPoPSigner
+    supplier: ArtifactSupplier
 
     def __post_init__(self) -> None:
-        if type(self.profile) is not int or self.profile not in (METHOD_B_V1, METHOD_B_V2):
-            message = "Unsupported ANS Method B revision"
-            raise ValueError(message)
+        check_validity(self.dpop.certificate, time.time())
+        self._current()
+
+    def _current(self) -> Artifacts:
+        artifacts, evidence = self.supplier.current()
+        token = evidence.token
+        leaf = fingerprint(self.dpop.certificate)
         if (
-            not isinstance(self.key.curve, ec.SECP256R1)
-            or self.key.public_key() != self.evidence.certificate.public_key()
-            or not self.evidence.receipt
-            or not self.evidence.status
+            token.agent_id != self.binding.registration_id
+            or str(token.name) != self.binding.ans_name
+            or self.dpop.name != token.name
+            or not any(cert.fingerprint == leaf for cert in token.valid_identity_certs)
         ):
-            message = "ANS requires a matching P-256 identity and both evidence artifacts"
-            raise ValueError(message)
+            message = "The identity certificate and current ANS registration do not match"
+            raise VerificationError(message)
+        return artifacts
 
-    def withdraw(self) -> None:
-        """Stop signing immediately, even if the last token has time left."""
-        self._withdrawn = True
-
-    def sign(self, request: httpx.Request) -> str:
-        """Attach the proof once and return its opaque identifier for local correlation."""
-        now = int(time.time())
-        evidence = self.evidence
-        if self._withdrawn or not evidence.current(now):
-            message = "ANS evidence is outside its validity window"
-            raise ValueError(message)
+    def sign(self, request: httpx.Request) -> CredentialHandle:
+        """Sign the bytes being sent and return only a fingerprint for the audit trail."""
         url = request.url
         if (
             url.scheme != "https"
@@ -116,30 +76,8 @@ class AnsSigner:
         ):
             message = "Expected an unsigned HTTPS request without credentials, query or fragment"
             raise ValueError(message)
-
-        jti = str(uuid4())
-        leaf = evidence.certificate.public_bytes(Encoding.DER)
-        claims: dict[str, str | int] = {
-            "htm": request.method,
-            "htu": str(url.copy_with(raw_path=url.raw_path)),
-            "iat": now,
-            "jti": jti,
-            "ans_profile": self.profile,
-            "ans_content_digest": _digest(request.content),
-        }
-        if self.profile == METHOD_B_V2:
-            claims["ans_agent_id"] = str(evidence.binding.registration_id)
-            claims["ans_status_digest"] = _digest(evidence.status)
-        proof = jwt.encode(
-            claims,
-            self.key,
-            algorithm="ES256",
-            headers={
-                "typ": "dpop+jwt",
-                "jwk": ECAlgorithm.to_jwk(self.key.public_key(), as_dict=True),
-                "x5c": [base64.b64encode(leaf).decode("ascii")],
-            },
-        )
+        headers = self._current().headers()
+        proof = self.dpop.sign(request.method, str(url), content=request.content)
+        request.headers.update(headers)
         request.headers["DPoP"] = proof
-        request.headers.update(evidence_headers(evidence.receipt, evidence.status))
-        return jti
+        return CredentialHandle.of(proof)

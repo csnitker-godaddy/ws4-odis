@@ -4,26 +4,34 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import io
 import json
+import tempfile
 import time
 from contextlib import AsyncExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import httpx
 import jwt
-from ans_config import local_identity, registration
-from ans_fixture import issue_identity, partner_sites
-from ans_partner import IssueUpdate, Partner
+from ans_config import caller_identity
+from ans_fixture import partner_tls
+from ans_partner import PATH, IssueUpdate, Partner
+from ans_sdk import ANSError
 from cryptography.hazmat.primitives.asymmetric import ec
-from openshell_demo import ISSUE_PREFIX, ROUTER_PORT, SUBJECT, VENDOR_PORT, _sh, build_demo_router
+from openshell_demo import (
+    ISSUE_PREFIX,
+    ROUTER_PORT,
+    SUBJECT,
+    TRUST_ROOT_ID,
+    VENDOR_PORT,
+    _sh,
+    build_demo_router,
+)
 from pydantic import ValidationError
 
-from odis_harness.bridge.ans import METHOD_B_V1, METHOD_B_V2
-from odis_harness.bridge.ans_log import EVIDENCE_ERRORS
+from odis_harness.bridge.audit import SignedRequest, audit_signed_request
 from odis_harness.cli.builders import build_audit, resolve_opa_binary
 from odis_harness.mcp_forwarder.identity import VERIFIED_AGENT_TYPE
 from odis_harness.mcp_forwarder.inbound_auth import WorkloadJwtVerifier
@@ -31,17 +39,20 @@ from odis_harness.mcp_forwarder.policy import Decision, PolicyDecision, PolicyEv
 from odis_harness.mcp_forwarder.reason_codes import ReasonCode
 from odis_harness.mcp_forwarder.server import build_mcp_server
 from odis_harness.mcp_forwarder.transports import build_asgi_app, serving_http
-from odis_harness.mcp_forwarder.vendor_client import ToolDescriptor, ToolResult, VendorUnreachable
+from odis_harness.mcp_forwarder.vendor_client import (
+    PresentationRefusedError,
+    ToolDescriptor,
+    ToolResult,
+    VendorUnreachable,
+)
 from odis_harness.vault.dev import DevVault
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from ans_fixture import PartnerSite
+    from ans_sdk import RootKeys
 
     from odis_harness.bridge.ans import AnsSigner
-    from odis_harness.bridge.ans_log import TrustedLog
-    from odis_harness.bridge.ans_peer import AnsPeer
     from odis_harness.bridge.ans_registration import AnsRegistration
     from odis_harness.bundle import Family
     from odis_harness.cli.builders import VendorClientContext
@@ -50,6 +61,9 @@ if TYPE_CHECKING:
 _POLICY = Path(__file__).with_name("policy.yaml")
 _WORKLOAD_ISSUER = "https://fixture.example.test/"
 _MAX_PORT = 65535
+_MAX_REQUEST_ID = 128
+_AUDIT = Path("build/ans-local/audit.jsonl")
+_DESTINATION = f"https://127.0.0.1:{VENDOR_PORT}{PATH}"
 _TOOL = ToolDescriptor(
     name="update_issue",
     description="Update issue labels",
@@ -88,6 +102,15 @@ class DemoPolicy(PolicyEvaluator):
         return decision
 
 
+def _request_id(response: httpx.Response) -> str | None:
+    """Only one short, printable partner ID may reach the audit log."""
+    values = response.headers.get_list("X-Request-ID")
+    if len(values) != 1 or not 0 < len(values[0]) <= _MAX_REQUEST_ID:
+        return None
+    value = values[0]
+    return value if value.isascii() and value.isprintable() else None
+
+
 @dataclass
 class JiraPresenter:
     """Bridge-mode vendor client. Only Router-approved tool calls reach call_tool."""
@@ -95,12 +118,11 @@ class JiraPresenter:
     context: VendorClientContext
     record: AnsRegistration
     signer: AnsSigner
-    peer: AnsPeer
-    calls: dict[str, tuple[str, str | None]] = field(default_factory=dict)
+    client: httpx.AsyncClient
 
     def __post_init__(self) -> None:
         ctx = self.context
-        binding = self.signer.evidence.binding
+        binding = self.signer.binding
         entitlement = self.record.provider_entitlements.get(ctx.family_name, {})
         if (
             self.record.binding_for(binding.registry) != binding
@@ -118,11 +140,13 @@ class JiraPresenter:
             message = "Registration does not permit this issuer, delegation mode or endpoint"
             raise ValueError(message)
         if (
-            ctx.family_name != "jira-prod"
+            ctx.bundle.family(ctx.family_name) != ctx.family
+            or ctx.family_name != "jira-prod"
             or ctx.family.default_mode != "strict"
             or not ctx.family.governs_tool(_TOOL.name)
             or ctx.family.vendor_mcp.egress_mode != "bridge"
-            or ctx.family.vendor_mcp.url != self.peer.url
+            or not ctx.family.vendor_mcp.url.startswith("https://")
+            or str(httpx.URL(ctx.family.vendor_mcp.url)) != ctx.family.vendor_mcp.url
         ):
             message = "Grant does not permit the configured Jira tool and destination"
             raise ValueError(message)
@@ -133,47 +157,53 @@ class JiraPresenter:
     async def call_tool(
         self, name: str, arguments: Mapping[str, Any], *, correlation_id: str | None = None
     ) -> ToolResult:
-        if (
-            name != _TOOL.name
-            or not correlation_id
-            or self.context.bundle.expired()
-            or not self.record.current()
-        ):
-            message = "No current grant for this operation"
-            raise VendorUnreachable(message)
-        # Construct a fresh request. No caller headers or ODIS credentials cross this boundary.
+        ctx = self.context
+        if name != _TOOL.name or not correlation_id:
+            raise PresentationRefusedError(ReasonCode.DENY)
         try:
             action = IssueUpdate.model_validate(arguments)
-        except ValidationError:
-            return ToolResult(
-                content=[{"type": "text", "text": "Invalid label update"}], is_error=True
-            )
-        request = httpx.Request("POST", self.peer.url, json=action.model_dump())
+        except ValidationError as exc:
+            raise PresentationRefusedError(ReasonCode.OBLIGATION_VIOLATION) from exc
+
+        # The grant supplies the destination. Only validated tool arguments form the body.
+        target = ctx.family.vendor_mcp
+        request = httpx.Request("POST", target.url, json=action.model_dump())
+        if ctx.bundle.expired():
+            raise PresentationRefusedError(ReasonCode.GRANT_EXPIRED)
+        if not self.record.current():
+            raise PresentationRefusedError(ReasonCode.DENY)
+        if ctx.delegation_active is not None and ctx.delegation_active(ctx.bundle) is not True:
+            raise PresentationRefusedError(ReasonCode.DELEGATION_INACTIVE)
         try:
-            async with self.peer.connect() as (identity, send):
-                print(
-                    f"[ODIS Bridge] Verified partner {identity.ans_name} "
-                    f"via {self.peer.logs[identity.registry].origin} on this TLS connection"
-                )
-                print(f"              Partner agentId={identity.registration_id}")
-                if self.context.bundle.expired() or not self.record.current():
-                    message = "Grant or registration expired during partner authentication"
-                    raise VendorUnreachable(message)
-                handle = self.signer.sign(request)
-                self.calls[handle] = (correlation_id, None)
-                print(
-                    f"[ODIS Bridge] Signed {request.method} {request.url} "
-                    f"with ANS Method B v{self.signer.profile}"
-                )
-                print(f"              DPoP jti={handle}")
-                print("              Attached X-SCITT-Receipt and X-ANS-Status-Token")
-                response = await send(request)
-        except ValueError as exc:
-            print("[ODIS Bridge] Refused unauthenticated or incomplete partner exchange")
-            message = "Could not present the authorized request"
+            handle = self.signer.sign(request)
+        except (ANSError, ValueError) as exc:
+            raise PresentationRefusedError(ReasonCode.PRESENTATION_FAILED) from exc
+
+        response = None
+        try:
+            print(f"[ODIS Bridge] Signed POST {request.url} with ANS Method B profile 1")
+            print("              Attached DPoP, X-SCITT-Receipt and X-ANS-Status-Token")
+            async with asyncio.timeout(10):
+                response = await self.client.send(request, follow_redirects=False, auth=None)
+        except (httpx.HTTPError, TimeoutError) as exc:
+            message = "No usable HTTPS response from the partner"
             raise VendorUnreachable(message) from exc
-        request_id = response.headers.get("X-Request-ID")
-        self.calls[handle] = (correlation_id, request_id)
+        finally:
+            # A missing response leaves the outcome unknown. Never replay a signed update.
+            request_id = _request_id(response) if response is not None else None
+            audit_signed_request(
+                ctx.audit,
+                ctx.bundle,
+                ctx.family_name,
+                target.endpoint_id,
+                SignedRequest(
+                    correlation_id=correlation_id,
+                    caller=self.signer.binding,
+                    proof=handle,
+                    http_status=response.status_code if response is not None else None,
+                    partner_request_id=request_id,
+                ),
+            )
         print(f"[partner → presenter] HTTP {response.status_code}  request ID={request_id}")
         return ToolResult(
             content=[{"type": "text", "text": response.text}], is_error=not response.is_success
@@ -218,6 +248,7 @@ async def _sandbox(token: str) -> int:
         "-u",
         "/app/agent.py",
         "--token-stdin",
+        "--check-partner-policy",
         stdin=(token + "\n").encode(),
         capture_output=False,
     )
@@ -235,76 +266,51 @@ async def main() -> int:
         help="use an existing local registration (default DIR: build/ans-local/registration)",
     )
     parser.add_argument("--tl-port", type=int, help="override the configured loopback TL port")
-    parser.add_argument(
-        "--profile",
-        choices=(METHOD_B_V1, METHOD_B_V2),
-        type=int,
-        help="override the configured Method B revision for this run",
-    )
-    parser.add_argument(
-        "--partner", nargs="+", help="configured partners to exercise in order (default: first)"
-    )
-    parser.add_argument(
-        "--partner-tl",
-        type=Path,
-        metavar="DIR",
-        help="use existing partner registrations, logs and loopback HTTPS server material",
-    )
     args = parser.parse_args()
-    if args.local_tl is None and (args.tl_port is not None or args.profile is not None):
-        parser.error("--tl-port and --profile require --local-tl")
+    if args.local_tl is None and args.tl_port is not None:
+        parser.error("--tl-port requires --local-tl")
     if args.tl_port is not None and not 1 <= args.tl_port <= _MAX_PORT:
         parser.error("--tl-port must be between 1 and 65535")
     async with AsyncExitStack() as stack:
         try:
-            if args.local_tl is None:
-                print("[ANS fixture] Generated caller key, status token and one-entry log")
-                record = registration()
-                signer, caller_log = await issue_identity(record.binding_for("local"))
-            else:
-                record, signer, caller_log = await stack.enter_async_context(
-                    local_identity(args.local_tl, tl_port=args.tl_port, profile=args.profile)
-                )
-            sites = await partner_sites(stack, args.partner_tl, args.partner)
-        except httpx.HTTPStatusError as exc:
-            parser.exit(
-                2, f"TL returned HTTP {exc.response.status_code} for {exc.request.url.path}\n"
+            record, signer, keys = await stack.enter_async_context(
+                caller_identity(args.local_tl, tl_port=args.tl_port)
             )
-        except httpx.HTTPError as exc:
-            parser.exit(2, f"Could not read the configured TL: {exc}\n")
-        except (*EVIDENCE_ERRORS, OSError) as exc:
-            reason = str(exc) or type(exc).__name__
-            parser.exit(2, f"Invalid ANS configuration or log evidence: {reason}\n")
-        binding = signer.evidence.binding
-        print(f"[ODIS registration] {record.agent_id} → {binding.ans_name}")
-        print(f"[ANS caller] TL={caller_log.origin}  agentId={binding.registration_id}")
-        for site in sites:
-            rc = await _run(record, signer, caller_log, site)
-            if rc:
-                return rc
-    return 0
+        except (ANSError, ValueError, OSError, TypeError, httpx.InvalidURL) as exc:
+            parser.exit(2, f"Could not load ANS caller or log evidence: {exc}\n")
+        return await _run(record, signer, keys)
 
 
-async def _run(
-    record: AnsRegistration, signer: AnsSigner, caller_log: TrustedLog, site: PartnerSite
-) -> int:
-    print(f"[ODIS destination] {site.peer.url}")
+async def _run(record: AnsRegistration, signer: AnsSigner, keys: RootKeys) -> int:
     partner = Partner(
-        signer.evidence.binding,
-        caller_log,
-        url=site.peer.url,
-        headers=site.headers,
-        profile=signer.profile,
+        keys,
+        url=_DESTINATION,
+        caller_id=signer.binding.registration_id,
+        caller_name=signer.binding.ans_name,
     )
-    audit = io.StringIO()
-    with DevVault() as vault:
-        async with serving_http(partner.app, port=VENDOR_PORT, ssl_certfile=str(site.pem)):
+    active_delegations = {(TRUST_ROOT_ID, record.policy_profile_ref)}
+    _AUDIT.parent.mkdir(parents=True, exist_ok=True)
+    with (
+        tempfile.TemporaryDirectory() as directory,
+        _AUDIT.open("a+", encoding="utf-8") as audit,  # noqa: ASYNC230 - synchronous AuditSink
+        DevVault() as vault,
+    ):
+        start = audit.seek(0, 2)
+        pem = Path(directory) / "partner.pem"
+        tls = partner_tls(pem)
+        async with (
+            serving_http(partner.app, port=VENDOR_PORT, ssl_certfile=str(pem)),
+            httpx.AsyncClient(verify=tls, trust_env=False) as client,
+        ):
             router = await build_demo_router(
                 vault,
-                site.peer.url,
+                _DESTINATION,
                 resolve_opa_binary(None),
                 build_audit(audit),
-                lambda ctx: JiraPresenter(ctx, record, signer, site.peer),
+                lambda ctx: JiraPresenter(ctx, record, signer, client),
+                delegation_active=lambda grant: (
+                    (grant.trust_root_id, grant.bundle_id) in active_delegations
+                ),
             )
             router.policy_evaluator = DemoPolicy(
                 opa_binary=router.policy_evaluator.opa_binary, record=record
@@ -320,42 +326,50 @@ async def _run(
             )
             async with serving_http(app, port=ROUTER_PORT):
                 rc = await _sandbox(token)
+        if rc:
+            return rc
+        audit.seek(start)
+        events = [json.loads(line) for line in audit]
+    return _check_run(events, partner, record.agent_id)
 
-    if rc:
-        return rc
-    presenter = router.vendor_clients["jira-prod"]
-    events = [json.loads(line) for line in audit.getvalue().splitlines()]
+
+def _check_run(events: list[dict[str, Any]], partner: Partner, agent_id: str) -> int:
     forwarded = [e for e in events if e["event_type"] == "odis.mcp.forward"]
     refused = [e for e in events if e["event_type"] == "odis.mcp.forward_refused"]
+    signed = [e for e in events if e["event_type"] == "odis.bridge.ans_signed_request"]
+    decisions = forwarded + refused
     if (
-        not isinstance(presenter, JiraPresenter)
-        or len(forwarded) != 1
-        or forwarded[0]["extra"]["mode"] != "policy_allow"
-        or len(refused) != 1
+        len(refused) != 1
         or refused[0]["reason_code"] != "deny"
+        or len({e["correlation_id"] for e in decisions}) != len(decisions)
         or any(
-            event["extra"]["actor"]["agent"] != {"id": record.agent_id, "type": VERIFIED_AGENT_TYPE}
-            for event in (forwarded[0], refused[0])
+            event["extra"]["actor"]["agent"] != {"id": agent_id, "type": VERIFIED_AGENT_TYPE}
+            for event in decisions
         )
-        or len(presenter.calls) != 1
-        or partner.requests != 1
-        or len(partner.accepted) != 1
+        or any(e["extra"]["mode"] != "policy_allow" for e in forwarded)
+        or [e["correlation_id"] for e in signed] != [e["correlation_id"] for e in forwarded]
+    ):
+        print(f"FAIL — Router decisions do not match the signed requests. See {_AUDIT}")
+        return 1
+    received = {e["extra"]["proof"]: e["extra"]["partner_request_id"] for e in signed}
+    if (
+        [e["extra"]["http_status"] for e in signed] != [200, 403]
+        or partner.requests != len(signed)
+        or len(partner.verified) != len(signed)
+        or received != partner.verified
         or partner.labels != ["odis-demo"]
     ):
-        print("FAIL: expected one signed update and one policy refusal")
+        print(f"FAIL — Signed requests do not match the partner outcomes. See {_AUDIT}")
         return 1
-    handle, (correlation, partner_id) = next(iter(presenter.calls.items()))
-    if (
-        not partner_id
-        or partner.accepted.get(handle) != partner_id
-        or forwarded[0]["correlation_id"] != correlation
-        or refused[0]["correlation_id"] == correlation
-    ):
-        print("FAIL: Router, proof and partner request IDs did not match")
-        return 1
-    print(f"\n[local audit] Router {correlation} → proof {handle[:8]} → partner {partner_id[:8]}")
+    for event in signed:
+        extra = event["extra"]
+        print(
+            f"[local audit] Router {event['correlation_id']} → proof {extra['proof'][:19]} "
+            f"→ partner {extra['partner_request_id']}  HTTP {extra['http_status']}"
+        )
     print(f"[local audit] Router {refused[0]['correlation_id']} → denied before signing")
-    print("PASS — 2 tool calls, 1 signature, 1 mutually verified HTTPS update, 1 Router denial")
+    print(f"[local audit] Events saved to {_AUDIT}")
+    print("PASS — 3 tool calls, 2 signatures, 1 update, 1 Router denial, 1 partner denial")
     return 0
 
 

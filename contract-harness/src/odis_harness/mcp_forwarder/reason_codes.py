@@ -37,6 +37,8 @@ class ReasonCode(StrEnum):
     #: The bundle declares the tool as policed, but no action-limit enforcer is
     #: registered for it. Fails closed rather than forwarding unchecked.
     UNENFORCEABLE_TOOL = "unenforceable_tool"
+    #: The Bridge could not produce a valid credential for the approved call.
+    PRESENTATION_FAILED = "presentation_failed"
     VENDOR_UNREACHABLE = "vendor_unreachable"
     #: The tool name carried no routable family prefix, or named an unknown family.
     UNROUTED_FAMILY = "unrouted_family"

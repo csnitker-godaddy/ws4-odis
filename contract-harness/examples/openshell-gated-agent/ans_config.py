@@ -1,30 +1,39 @@
-"""Host-side inputs for the OpenShell example's ANS presenter."""
+"""Load a presenter identity on the host, outside the OpenShell sandbox."""
 
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import httpx
+from ans_fixture import generate
+from ans_sdk import DPoPSigner, LogClient, RootKeys
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from pydantic import BaseModel, Field
 
-from odis_harness.bridge.ans_log import TrustedLog
-from odis_harness.bridge.ans_peer import AnsPeer
-from odis_harness.bridge.ans_registration import AnsBinding, AnsRegistration
-from odis_harness.bridge.ans_status import AnsIdentity
+from odis_harness.bridge.ans import AnsSigner, CallerArtifacts
+from odis_harness.bridge.ans_registration import AnsRegistration
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping
-    from contextlib import AsyncExitStack
-
-    from odis_harness.bridge.ans import AnsSigner
+    from collections.abc import AsyncIterator
 
 
 _DEMO = Path(__file__).parent
+_LOOPBACK = {"127.0.0.1", "::1"}
+
+
+class _LoopbackHTTP(httpx.AsyncHTTPTransport):
+    """The local reference TL serves plain HTTP. Remote logs always use SDK HTTPS."""
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if request.url.host not in _LOOPBACK:
+            message = "Plain HTTP is limited to a loopback TL"
+            raise ValueError(message)
+        request.url = request.url.copy_with(scheme="http")
+        return await super().handle_async_request(request)
 
 
 class Registry(BaseModel, extra="forbid"):
@@ -32,58 +41,18 @@ class Registry(BaseModel, extra="forbid"):
     url: str
     root_keys: Path | None = None
 
-    @asynccontextmanager
-    async def open(
-        self, alias: str, directory: Path, *, transport: httpx.AsyncBaseTransport | None = None
-    ) -> AsyncIterator[TrustedLog]:
-        async with httpx.AsyncClient(
-            base_url=self.url, trust_env=False, transport=transport
-        ) as client:
-            log = TrustedLog(registry=alias, origin=self.origin, client=client)
-            pins = (directory / self.root_keys).read_text() if self.root_keys else None
-            await log.bootstrap(pins)
-            source = str(self.root_keys) if pins else str(client.base_url.join("/root-keys"))
-            if transport is not None:
-                source = "fixture " + source
-            print(f"[ANS trust] {alias} → {self.origin}  keys from {source}")
-            yield log
-
-
-class TrustConfig(BaseModel, extra="forbid"):
-    registries: dict[str, Registry] = Field(min_length=1)
-    pins: dict[str, AnsBinding] = Field(default_factory=dict)
-
-    @classmethod
-    def load(cls, directory: Path = _DEMO) -> TrustConfig:
-        config = cls.model_validate_json((directory / "ans-trust.json").read_bytes())
-        for url, pin in config.pins.items():
-            if pin.registry not in config.registries:
-                message = f"Untrusted partner registry {pin.registry!r}"
+    def client(self, tl_port: int | None) -> LogClient:
+        url = httpx.URL(self.url)
+        if tl_port is not None:
+            if url.host not in _LOOPBACK:
+                message = "--tl-port requires a loopback TL"
                 raise ValueError(message)
-            if not url.startswith("https://") or str(httpx.URL(url)) != url:
-                message = "Registration pins require canonical HTTPS URLs"
-                raise ValueError(message)
-        return config
-
-    async def open_logs(
-        self,
-        stack: AsyncExitStack,
-        directory: Path,
-        *,
-        transports: Mapping[str, httpx.AsyncBaseTransport] | None = None,
-    ) -> dict[str, TrustedLog]:
-        """Bootstrap shared log keys without looking up any agent."""
-        logs = {}
-        for alias, registry in self.registries.items():
-            transport = transports[alias] if transports is not None else None
-            logs[alias] = await stack.enter_async_context(
-                registry.open(alias, directory, transport=transport)
+            url = url.copy_with(port=tl_port)
+        if url.scheme == "http" and url.host in _LOOPBACK:
+            return LogClient(
+                str(url.copy_with(scheme="https")), transport=_LoopbackHTTP(trust_env=False)
             )
-            await logs[alias].load_checkpoints()
-        return logs
-
-    def peer(self, url: str, logs: Mapping[str, TrustedLog]) -> AnsPeer:
-        return AnsPeer(url=url, logs=logs, expected=self.pins.get(str(httpx.URL(url))))
+        return LogClient(str(url))
 
 
 class PresenterConfig(BaseModel, extra="forbid"):
@@ -91,7 +60,7 @@ class PresenterConfig(BaseModel, extra="forbid"):
     registries: dict[str, Registry]
     identity_certificate: Path
     identity_key: Path
-    method_b_profile: int = Field(strict=True, ge=1, le=2)
+    method_b_profile: Literal[1] = 1
 
 
 def registration(directory: Path = _DEMO) -> AnsRegistration:
@@ -99,36 +68,49 @@ def registration(directory: Path = _DEMO) -> AnsRegistration:
 
 
 @asynccontextmanager
-async def local_identity(
-    directory: Path, *, tl_port: int | None = None, profile: int | None = None
-) -> AsyncIterator[tuple[AnsRegistration, AnsSigner, TrustedLog]]:
-    record = registration(directory)
-    config = PresenterConfig.model_validate_json((directory / "ans-presenter.json").read_bytes())
-    binding = record.binding_for(config.registry)
-    registry = config.registries[config.registry]
-    certificate = x509.load_pem_x509_certificate(
-        (directory / config.identity_certificate).read_bytes()
-    )
-    key = load_pem_private_key((directory / config.identity_key).read_bytes(), password=None)
-    if not isinstance(key, ec.EllipticCurvePrivateKey):
-        message = "Expected the registered P-256 identity key"
-        raise TypeError(message)
-
-    if tl_port is not None:
-        url = httpx.URL(registry.url)
-        if url.host not in {"127.0.0.1", "::1"}:
-            message = "--tl-port requires a loopback TL"
-            raise ValueError(message)
-        registry.url = str(url.copy_with(port=tl_port))
-    async with registry.open(config.registry, directory) as log:
-        print(f"[ANS local TL] Fetching status, receipt and checkpoint from {registry.url}")
-        source = AnsIdentity(
-            log=log,
-            binding=binding,
-            profile=config.method_b_profile if profile is None else profile,
+async def caller_identity(
+    directory: Path | None = None, *, tl_port: int | None = None
+) -> AsyncIterator[tuple[AnsRegistration, AnsSigner, RootKeys]]:
+    """Both modes verify the same caller binding, certificate and signed artifacts."""
+    record = registration(directory or _DEMO)
+    if directory is None:
+        binding = record.binding_for("local")
+        fixture = generate(binding)
+        dpop = DPoPSigner(fixture.key, fixture.certificate)
+        client = LogClient(f"https://{fixture.origin}", transport=fixture.transport())
+        origin, pinned = fixture.origin, None
+        print("[ANS fixture] Generated a caller identity and a one-entry transparency log")
+    else:
+        config = PresenterConfig.model_validate_json(
+            (directory / "ans-presenter.json").read_bytes()
         )
-        async with source.presenting(key, certificate) as signer:
-            print(f"[ANS local TL] Verified inclusion against {log.origin}'s signed checkpoint")
-            ttl = signer.evidence.expires_at - signer.evidence.issued_at
-            print(f"[ODIS Bridge] Refreshing status in the background at half the {ttl}s lifetime")
-            yield record, signer, log
+        binding = record.binding_for(config.registry)
+        registry = config.registries.get(config.registry)
+        if registry is None:
+            message = f"Unknown registry {config.registry!r}"
+            raise ValueError(message)
+        key = load_pem_private_key((directory / config.identity_key).read_bytes(), password=None)
+        if not isinstance(key, ec.EllipticCurvePrivateKey):
+            message = "Expected the registered P-256 identity key"
+            raise TypeError(message)
+        cert = x509.load_pem_x509_certificate(
+            (directory / config.identity_certificate).read_bytes()
+        )
+        dpop = DPoPSigner(key, cert)
+        origin = registry.origin
+        pinned = (directory / registry.root_keys).read_text() if registry.root_keys else None
+        client = registry.client(tl_port)
+        print(f"[ANS log] Using existing registration on {origin}")
+
+    async with client:
+        roots = await client.get_root_keys() if pinned is None else pinned
+        keys = RootKeys(roots, expected_name=origin)
+        source = "/root-keys" if pinned is None else "pinned keys"
+        print(f"[ANS trust] {origin}  keys from {source}")
+        async with CallerArtifacts(client, binding, keys, pinned=pinned is not None) as supplier:
+            signer = AnsSigner(binding=binding, dpop=dpop, supplier=supplier)
+            token = supplier.current()[1].token
+            print(f"[ODIS registration] {record.agent_id} → {binding.ans_name}")
+            print(f"[ANS caller] agentId={binding.registration_id}  status={token.status}")
+            print("[ODIS Bridge] Verified receipt and status. Refreshing status in the background.")
+            yield record, signer, keys
