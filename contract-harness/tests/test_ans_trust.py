@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import json
 import time
 from contextlib import AsyncExitStack
 from dataclasses import replace
@@ -19,6 +20,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from starlette.applications import Starlette
 from starlette.responses import Response
 from starlette.routing import Route
+from structlog.testing import capture_logs
 
 from odis_harness.bridge import ans_log
 from odis_harness.bridge.ans import evidence_headers
@@ -264,3 +266,47 @@ async def test_rotated_server_token_is_checked_against_the_expected_log(tmp_path
         else:
             with pytest.raises(ValueError, match="eligible status"):
                 await log.verify_server(token=rotated, **args)
+
+
+_LATEST = "/v1/log/checkpoint/history?order=DESC&limit=10"
+
+
+def _history_with_unverifiable(history, *, keep_valid):
+    """A valid checkpoint at size 1, plus one at size 2 whose only entry does not verify.
+
+    Production returned one such checkpoint on 2026-12-16: its C2SP signature was labelled JWS.
+    """
+    [valid] = json.loads(history)["checkpoints"]
+    root = valid["checkpointText"].splitlines()[2]
+    bad = {
+        "checkpointText": f"{_TL}\n2\n{root}\n",
+        "signatures": [{**valid["signatures"][0], "signatureType": "JWS"}],
+    }
+    checkpoints = [bad, valid] if keep_valid else [bad]
+    return json.dumps({"checkpoints": checkpoints}).encode()
+
+
+@pytest.mark.parametrize("keep_valid", [True, False])
+async def test_startup_skips_an_unverifiable_checkpoint_but_needs_one_that_verifies(
+    tmp_path, keep_valid
+):
+    binding = partner_fixtures()["east"].binding
+    fixture = generate(binding, _TL)
+    history = fixture.responses[_LATEST]
+    fixture.responses[_LATEST] = _history_with_unverifiable(history, keep_valid=keep_valid)
+    async with _REGISTRY.open("test", tmp_path, transport=fixture.transport()) as log:
+        with capture_logs() as logs:
+            if keep_valid:
+                await log.load_checkpoints()
+            else:
+                with pytest.raises(ValueError, match="checkpoint"):
+                    await log.load_checkpoints()
+        assert [e["tree_size"] for e in logs if e["event"] == "ans.checkpoint.skipped"] == ["2"]
+        assert list(log._roots) == ([1] if keep_valid else [])  # noqa: SLF001 - the cache is the subject
+        # A receipt's own tree size is still refused when its checkpoint does not verify.
+        fixture.responses["/v1/log/checkpoint/history?fromSize=2&toSize=2&limit=1"] = (
+            _history_with_unverifiable(history, keep_valid=False)
+        )
+        with pytest.raises(ValueError, match="signature"):
+            await log.load_checkpoints(2)
+        assert 2 not in log._roots  # noqa: SLF001 - the cache is the subject

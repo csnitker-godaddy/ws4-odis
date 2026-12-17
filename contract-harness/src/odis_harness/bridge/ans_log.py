@@ -92,6 +92,13 @@ def _check_signing_usage(certificate: x509.Certificate) -> None:
             raise ValueError(message)
 
 
+def _claimed_size(checkpoint: object) -> str | None:
+    """The unverified size line, for logging a skipped checkpoint only."""
+    text = checkpoint.get("checkpointText") if isinstance(checkpoint, Mapping) else None
+    lines = text.splitlines() if isinstance(text, str) else []
+    return lines[1] if len(lines) > 1 else None
+
+
 def key_id(public: ec.EllipticCurvePublicKey) -> bytes:
     spki = public.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
     return hashlib.sha256(spki).digest()[:_KID_SIZE]
@@ -244,8 +251,23 @@ class TrustedLog:
         if size is not None and len(checkpoints) != 1:
             message = "Expected one checkpoint for the receipt's tree size"
             raise ValueError(message)
+        verified = 0
         for checkpoint in reversed(checkpoints):
-            signed_size, digest = await self._verify_checkpoint(checkpoint)
+            try:
+                signed_size, digest = await self._verify_checkpoint(checkpoint)
+            except EVIDENCE_ERRORS as exc:
+                if size is not None:
+                    raise
+                # Priming only: an unverifiable checkpoint is never used, so skip it. A
+                # receipt that needs this size fetches it again and is refused then.
+                _LOG.warning(
+                    "ans.checkpoint.skipped",
+                    origin=self.origin,
+                    tree_size=_claimed_size(checkpoint),
+                    error=type(exc).__name__,
+                )
+                continue
+            verified += 1
             if size is not None and signed_size != size:
                 message = "Signed checkpoint does not match the requested tree size"
                 raise ValueError(message)
@@ -254,6 +276,9 @@ class TrustedLog:
             if self._roots.setdefault(signed_size, digest) != digest:
                 message = "Conflicting signed checkpoints for the same tree size"
                 raise ValueError(message)
+        if checkpoints and not verified:
+            message = "No signed checkpoint from the configured log verifies"
+            raise ValueError(message)
 
     async def _verify_checkpoint(self, checkpoint: Mapping[str, object]) -> tuple[int, bytes]:
         body = checkpoint["checkpointText"]
