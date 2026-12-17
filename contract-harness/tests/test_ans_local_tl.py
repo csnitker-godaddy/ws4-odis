@@ -13,7 +13,7 @@ import cbor2
 import httpx
 import jwt
 import pytest
-from ans_config import local_identity
+from ans_config import PresenterConfig, local_identity
 from ans_demo import main
 from ans_fixture import _certificate, _sign1, partner_fixtures
 from ans_partner import Partner
@@ -116,7 +116,8 @@ def _reseal(responses, log, change):
     signature = kid + log.sign(body, ec.ECDSA(hashes.SHA256()))
     history = json.loads(responses[_HISTORY])
     history["checkpoints"][0].update(checkpointText=body.decode("ascii"))
-    history["checkpoints"][0]["signatures"][0]["rawSignature"] = base64.b64encode(signature).decode()
+    signed = base64.b64encode(signature).decode()
+    history["checkpoints"][0]["signatures"][0]["rawSignature"] = signed
     responses[_HISTORY] = json.dumps(history).encode()
     now = int(time.time())
     responses[_RECEIPT] = _sign1(
@@ -202,7 +203,7 @@ async def test_registered_identity_round_trip(tmp_path, profile, capsys, monkeyp
         ("checkpoint", "checkpoint signature"),
         ("pin", "key ID"),
         ("certificate", "certificate mismatch"),
-        ("status", "ACTIVE status"),
+        ("status", "eligible status"),
         ("id", "registration"),
         ("name", "registration"),
         ("origin", "origin"),
@@ -454,3 +455,65 @@ async def test_event_name_must_still_match_its_own_host_and_version(tmp_path, mo
     with pytest.raises(ValueError, match="mismatch"):
         async with local_identity(tmp_path):
             pass
+
+
+@pytest.mark.parametrize("status", ["WARNING", "DEPRECATED"])
+async def test_caller_statuses_ans6_accepts_are_usable(tmp_path, monkeypatch, status):
+    # ANS-6 section 4.4 step 8: "Accept only ACTIVE, WARNING or DEPRECATED".
+    responses, _, _ = _registration(
+        tmp_path, x509.UniformResourceIdentifier(_NAME), status=status
+    )
+    _serve(monkeypatch, responses)
+    async with local_identity(tmp_path) as (_, signer, _):
+        signer.sign(httpx.Request("POST", PARTNER_URL))
+
+
+async def test_status_older_than_the_declared_limit_is_not_signed_on(tmp_path, monkeypatch):
+    # A one-hour token outlives the 300 seconds ODIS allows a revocation to take
+    # effect, so an unreachable log must stop signing at the declared limit.
+    responses, key, claims = _registration(tmp_path, x509.UniformResourceIdentifier(_NAME))
+    now = int(time.time())
+    responses[_STATUS] = _sign1(
+        key, cbor2.dumps({**claims, 3: now, 4: now + 3600}), {3: STATUS_TYPE}
+    )
+    _serve(monkeypatch, responses)
+    config = tmp_path / "ans-presenter.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "max_status_age": 240}))
+    async with local_identity(tmp_path) as (_, signer, _):
+        responses[_STATUS] = 503
+        monkeypatch.setattr(ans, "time", SimpleNamespace(time=lambda: now + 239))
+        signer.sign(httpx.Request("POST", PARTNER_URL))
+        monkeypatch.setattr(ans, "time", SimpleNamespace(time=lambda: now + 241))
+        request = httpx.Request("POST", PARTNER_URL)
+        with pytest.raises(ValueError, match="validity"):
+            signer.sign(request)
+        assert "dpop" not in request.headers
+
+
+async def test_refresh_keeps_status_inside_the_declared_limit(tmp_path, monkeypatch):
+    # With a limit, the refresh runs at half the limit, not half the token's lifetime.
+    responses, key, claims = _registration(tmp_path, x509.UniformResourceIdentifier(_NAME))
+    now = int(time.time())
+    responses[_STATUS] = _sign1(
+        key, cbor2.dumps({**claims, 3: now - 3, 4: now + 3600}), {3: STATUS_TYPE}
+    )
+    refreshed = asyncio.Event()
+    _serve(monkeypatch, responses, refreshed)
+    config = tmp_path / "ans-presenter.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "max_status_age": 4}))
+    async with local_identity(tmp_path) as (_, signer, _):
+        fresh = int(time.time())
+        responses[_STATUS] = _sign1(
+            key, cbor2.dumps({**claims, 3: fresh, 4: fresh + 3600}), {3: STATUS_TYPE}
+        )
+        await asyncio.wait_for(refreshed.wait(), timeout=3)
+        await asyncio.sleep(0.2)
+        assert signer.evidence.issued_at == fresh
+
+
+@pytest.mark.parametrize("limit", [0, -1, 301, True, "240"])
+def test_declared_status_age_must_fit_the_odis_revocation_bound(limit):
+    with pytest.raises(ValueError, match="max_status_age"):
+        PresenterConfig.model_validate(
+            {**json.loads((_DEMO / "ans-presenter.json").read_text()), "max_status_age": limit}
+        )

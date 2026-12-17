@@ -259,5 +259,5 @@ async def test_rotated_server_token_is_checked_against_the_expected_log(tmp_path
             assert await log.verify_server(token=rotated, **args) == binding
             assert await log.verify_server(token=token, **args) == binding
         else:
-            with pytest.raises(ValueError, match="ACTIVE status"):
+            with pytest.raises(ValueError, match="eligible status"):
                 await log.verify_server(token=rotated, **args)

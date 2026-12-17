@@ -518,3 +518,44 @@ async def test_approval_is_rechecked_after_partner_authentication(monkeypatch, s
             await adapter.call_tool("update_issue", _ACTION, correlation_id="local")
     assert seen == ["HEAD"]
     assert not adapter.calls
+
+
+@pytest.mark.parametrize("answer", [False, None])
+async def test_withdrawn_delegation_reaches_neither_the_partner_nor_the_signer(site, answer):
+    signer, _ = await issue_identity(_BINDING)
+    adapter = JiraPresenter(
+        _context(site.peer.url), _RECORD, signer, site.peer, delegation_active=lambda _: answer
+    )
+    seen = []
+
+    async def record(request):
+        seen.append(request.method)
+        return Response(headers=site.headers)
+
+    app = Starlette(routes=[Route(PATH, record, methods=["HEAD", "POST"])])
+    async with serving_http(app, port=httpx.URL(site.peer.url).port, ssl_certfile=str(site.pem)):
+        with pytest.raises(VendorUnreachable, match="delegation"):
+            await adapter.call_tool("update_issue", _ACTION, correlation_id="local")
+    assert seen == []
+    assert not adapter.calls
+
+
+async def test_delegation_withdrawn_during_partner_authentication_is_not_signed_for(site):
+    signer, _ = await issue_identity(_BINDING)
+    active = [True]
+    adapter = JiraPresenter(
+        _context(site.peer.url), _RECORD, signer, site.peer, delegation_active=lambda _: active[0]
+    )
+    seen = []
+
+    async def withdraw(request):
+        seen.append(request.method)
+        active[0] = False
+        return Response(headers=site.headers)
+
+    app = Starlette(routes=[Route(PATH, withdraw, methods=["HEAD", "POST"])])
+    async with serving_http(app, port=httpx.URL(site.peer.url).port, ssl_certfile=str(site.pem)):
+        with pytest.raises(VendorUnreachable, match="delegation"):
+            await adapter.call_tool("update_issue", _ACTION, correlation_id="local")
+    assert seen == ["HEAD"]
+    assert not adapter.calls

@@ -35,7 +35,7 @@ from odis_harness.mcp_forwarder.vendor_client import ToolDescriptor, ToolResult,
 from odis_harness.vault.dev import DevVault
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from ans_fixture import PartnerSite
 
@@ -43,7 +43,7 @@ if TYPE_CHECKING:
     from odis_harness.bridge.ans_log import TrustedLog
     from odis_harness.bridge.ans_peer import AnsPeer
     from odis_harness.bridge.ans_registration import AnsRegistration
-    from odis_harness.bundle import Family
+    from odis_harness.bundle import Bundle, Family
     from odis_harness.cli.builders import VendorClientContext
     from odis_harness.contracts import AuthzRequest
 
@@ -97,6 +97,14 @@ class JiraPresenter:
     signer: AnsSigner
     peer: AnsPeer
     calls: dict[str, tuple[str, str | None]] = field(default_factory=dict)
+    #: Trusted local delegation state. Anything but True is a withdrawal.
+    delegation_active: Callable[[Bundle], bool | None] | None = None
+
+    def _delegated(self) -> None:
+        check = self.delegation_active
+        if check is not None and check(self.context.bundle) is not True:
+            message = "No active delegation for this operation"
+            raise VendorUnreachable(message)
 
     def __post_init__(self) -> None:
         ctx = self.context
@@ -141,6 +149,7 @@ class JiraPresenter:
         ):
             message = "No current grant for this operation"
             raise VendorUnreachable(message)
+        self._delegated()
         # Construct a fresh request. No caller headers or ODIS credentials cross this boundary.
         try:
             action = IssueUpdate.model_validate(arguments)
@@ -159,6 +168,7 @@ class JiraPresenter:
                 if self.context.bundle.expired() or not self.record.current():
                     message = "Grant or registration expired during partner authentication"
                     raise VendorUnreachable(message)
+                self._delegated()
                 handle = self.signer.sign(request)
                 self.calls[handle] = (correlation_id, None)
                 print(

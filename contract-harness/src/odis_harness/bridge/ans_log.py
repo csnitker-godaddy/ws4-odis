@@ -42,6 +42,8 @@ _VALID_IDENTITY_CERTS = 6
 _VALID_SERVER_CERTS = 7
 _MAX_TREE_SIZE = (1 << 63) - 1
 _MAX_CHECKPOINTS = 128
+# ANS-6 §4.4: a verifier accepts these and no other status.
+_ELIGIBLE = frozenset({"ACTIVE", "WARNING", "DEPRECATED"})
 _REFRESH_COOLDOWN = 300
 _LOG = structlog.get_logger(__name__)
 EVIDENCE_ERRORS = (
@@ -375,14 +377,14 @@ class TrustedLog:
         if not (
             event["ansId"] == status[1] == str(binding.registration_id)
             and event["ansName"].lower() == status[5].lower() == name == binding.ans_name.lower()
-            and status[2] == "ACTIVE"
+            and status[2] in _ELIGIBLE
             and type(status[3]) is int
             and type(status[4]) is int
             and evidence.current(now)
             and (server_host is None or host == server_host.lower())
             and any(entry[1] in fingerprints for entry in status[certs])
         ):
-            message = "ANS registration, ACTIVE status, host or certificate mismatch"
+            message = "ANS registration, eligible status, host or certificate mismatch"
             raise ValueError(message)
         return evidence, host
 

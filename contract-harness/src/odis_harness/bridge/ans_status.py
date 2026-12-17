@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from cryptography import x509
     from cryptography.hazmat.primitives.asymmetric import ec
 
+    from odis_harness.bridge.ans import AnsEvidence
     from odis_harness.bridge.ans_log import TrustedLog
     from odis_harness.bridge.ans_registration import AnsBinding
 
@@ -34,6 +35,13 @@ class AnsIdentity:
     log: TrustedLog
     binding: AnsBinding
     profile: int
+    max_status_age: int | None = None
+
+    def _deadline(self, evidence: AnsEvidence) -> float:
+        """When signing on this evidence stops: its expiry, or the declared age if sooner."""
+        if self.max_status_age is None:
+            return evidence.expires_at
+        return min(evidence.expires_at, evidence.issued_at + self.max_status_age)
 
     @asynccontextmanager
     async def presenting(
@@ -53,7 +61,9 @@ class AnsIdentity:
             token=token,
             profile=self.profile,
         )
-        signer = AnsSigner(key=key, evidence=evidence, profile=self.profile)
+        signer = AnsSigner(
+            key=key, evidence=evidence, profile=self.profile, max_status_age=self.max_status_age
+        )
         async with asyncio.TaskGroup() as tasks:
             refresh = tasks.create_task(self._maintain(signer, status_path))
             try:
@@ -67,7 +77,7 @@ class AnsIdentity:
         delay = 0.0
         while True:
             current = signer.evidence
-            midpoint = (current.issued_at + current.expires_at) / 2
+            midpoint = (current.issued_at + self._deadline(current)) / 2
             await asyncio.sleep(max(delay, midpoint - time.time()))
             try:
                 token = await self.log.get(path)
@@ -105,7 +115,7 @@ class AnsIdentity:
             # A TL can reuse the same token through its cache window. Neither a
             # cache hit nor a transient outage extends the signed deadline.
             delay = min(60.0, max(1.0, delay * 2))
-            remaining = current.expires_at - time.time()
+            remaining = self._deadline(current) - time.time()
             if remaining > 0:
                 delay = min(delay, remaining, max(1.0, remaining / 2))
             _LOG.info(

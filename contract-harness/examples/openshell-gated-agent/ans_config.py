@@ -92,6 +92,8 @@ class PresenterConfig(BaseModel, extra="forbid"):
     identity_certificate: Path
     identity_key: Path
     method_b_profile: int = Field(strict=True, ge=1, le=2)
+    #: Seconds. At most the 300 that ODIS-L3-04 allows a revocation to take effect.
+    max_status_age: int | None = Field(default=None, strict=True, ge=1, le=300)
 
 
 def registration(directory: Path = _DEMO) -> AnsRegistration:
@@ -126,9 +128,12 @@ async def local_identity(
             log=log,
             binding=binding,
             profile=config.method_b_profile if profile is None else profile,
+            max_status_age=config.max_status_age,
         )
         async with source.presenting(key, certificate) as signer:
             print(f"[ANS local TL] Verified inclusion against {log.origin}'s signed checkpoint")
             ttl = signer.evidence.expires_at - signer.evidence.issued_at
+            if config.max_status_age is not None:
+                ttl = min(ttl, config.max_status_age)
             print(f"[ODIS Bridge] Refreshing status in the background at half the {ttl}s lifetime")
             yield record, signer, log

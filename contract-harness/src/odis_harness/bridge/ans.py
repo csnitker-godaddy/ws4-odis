@@ -78,6 +78,8 @@ class AnsSigner:
     evidence: AnsEvidence
     key: ec.EllipticCurvePrivateKey = field(repr=False)
     profile: int = METHOD_B_V2
+    #: Oldest status token to sign on, in seconds. None signs until the token expires.
+    max_status_age: int | None = None
     _withdrawn: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
@@ -101,7 +103,8 @@ class AnsSigner:
         """Attach the proof once and return its opaque identifier for local correlation."""
         now = int(time.time())
         evidence = self.evidence
-        if self._withdrawn or not evidence.current(now):
+        stale = self.max_status_age is not None and now - evidence.issued_at > self.max_status_age
+        if self._withdrawn or stale or not evidence.current(now):
             message = "ANS evidence is outside its validity window"
             raise ValueError(message)
         url = request.url
